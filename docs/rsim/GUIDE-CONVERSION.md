@@ -8,7 +8,8 @@ travail et décisions. On le met à jour à chaque décision (voir § 11).
 
 | | |
 | --- | --- |
-| Statut | Phase 0 terminée (voir [PHASE0-RESULTATS.md](PHASE0-RESULTATS.md)) ; Phase 1 à lancer |
+| Statut | Phase 1 terminée (voir [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md)) ; Phase 2 à lancer |
+| Dépôt rsim-core | `C:\Users\LENOVO\dev\rsim` (dépôt git local, à publier sous `bluesmart-robotics/rsim`) |
 | Machine cible | portable Intel i5-8350U, Intel UHD 620 intégrée, 7,8 Go de RAM : RSim doit y tourner durablement, caméras comprises |
 | Fork Horizon | https://github.com/bluesmart-robotics/horizon (clone : `C:\Users\LENOVO\dev\horizon`) |
 | Simulateur d'origine | `C:\Users\LENOVO\Downloads\3_Simulateur\3_Simulateur\` (`parking_v2.zip`, `PythonClient.zip`) |
@@ -61,9 +62,8 @@ modification contre RSim, pour une fraction du coût GPU/CPU/RAM.
   « classique » (pas Project AirSim, dont le client s'appelle `projectairsim`), **version 1.8.1**, 128 méthodes RPC.
 - **Format des messages** : msgpack-rpc, port 41451 ; les structures sont des **tableaux ordonnés** selon
   `attribute_order` de `types.py` (pas des dictionnaires). C'est le format que rsim-core doit parler.
-- Aucun script AirSim de l'équipe n'a été trouvé sur le PC. Le simulateur MATLAB du projet Safran/Novalta
-  (`Downloads\Simulateur.zip`) cite un autre `projet AirSim\config\settings.json` (ToF 4 m, sonar 7 m, caméra
-  stéréo 640 × 480), absent du PC : à récupérer (R-11).
+- Aucun script AirSim de l'équipe n'a été trouvé sur le PC. Le simulateur MATLAB du projet Safran/Novalta est
+  **hors périmètre** de ce portage (décision du 2026-12-16).
 
 ### 2.3 Configuration à reproduire (`parking_v2/settings.json`)
 
@@ -239,7 +239,8 @@ Règles :
 
 ## 6. Physique et contrôle
 
-**Choix à trancher en Phase 1 (décision D-03)** :
+**Choix tranché en Phase 1 (décision D-03) : option B**, physique et contrôleur écrits en Rust à partir des
+paramètres d'AirSim, sans lier AirLib :
 
 | Option | Pour | Contre |
 | --- | --- | --- |
@@ -306,15 +307,19 @@ sans le critère.
 **Acceptation** : § 2 et § 5 à jour ; mesures dans [PHASE0-RESULTATS.md](PHASE0-RESULTATS.md) et données brutes
 dans `C:\Users\LENOVO\dev\rsim-ref\phase0_20261216_2117\` (le dépôt rsim n'existe pas encore).
 
-### Phase 1 — rsim-core autonome
+### Phase 1 — rsim-core autonome (terminée le 2026-12-16)
 
-- [ ] Serveur msgpack-rpc sur 41451, méthodes P1 du § 5.
-- [ ] Lecture de `settings.json` (véhicules, positions, capteurs).
-- [ ] 4 multirotors, physique, contrôleur, tâches de vol ; sol plat à z = 0.
-- [ ] IMU ×3 et baromètre bruités.
+- [x] Serveur msgpack-rpc sur 41451, méthodes P1 du § 5 ; les 128 méthodes du client sont connues, les autres
+      renvoient `not implemented in RSim: …`.
+- [x] Lecture de `settings.json` (véhicules, positions, capteurs, `ClockSpeed`, `OriginGeopoint`).
+- [x] 4 multirotors, physique, contrôleur, tâches de vol ; sol plat à z = 0.
+- [x] IMU ×3 et baromètre bruités (modèles et paramètres d'AirSim), GPS et magnétomètre simplifiés.
+- [x] Module `msgpackrpc` de remplacement (`tools/python`) : le client AirSim d'origine ne s'installe plus
+      sur Python 3.10+.
 
-**Acceptation** : `multirotor/hello_drone.py` et un script 4 drones tournent **sans
-modification** ; tests de déterminisme verts.
+**Acceptation** : atteinte. 7 exemples AirSim non modifiés réussissent, 2 (`hello_drone`,
+`multi_agent_drone`) vont jusqu'à la demande d'images (Phase 4) ; 29 tests Rust verts, dont le déterminisme.
+Détails et mesures : [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md).
 
 ### Phase 2 — Monde voxel
 
@@ -397,7 +402,9 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | R-08 | Auteur et fork exact de `parking_v2` inconnus (Unreal 5.4.4 et API 1 connus) | fidélité | demander au fournisseur du build |
 | R-09 | Le build de référence plante sur la machine cible (GPU) | pas de référence d'images ni de charge GPU | mesurer sur une machine avec GPU dédié, ou obtenir des mesures de l'équipe |
 | R-10 | Aucune collision détectée dans `parking_v2` ; comportement réel du sol inconnu | référence de scène, `land`, `simGetCollisionInfo` | revérifier sur une machine où le rendu tient |
-| R-11 | Second `settings.json` du projet Safran (ToF, sonar, stéréo) non disponible | périmètre capteurs (télémètres P1 ?) | le demander à l'équipe |
+| R-11 | ~~Second `settings.json` du projet Safran~~ | hors périmètre | simulateur MATLAB écarté du portage (2026-12-16) |
+| R-12 | Le contrôleur de RSim est plus vif que `simple_flight` (aller de 10 m : 3,5 s contre 6,0 s ; dépassement 0,4 m contre 2,2 m) | scripts réglés sur AirSim | profil « simple_flight » à caler en Phase 6 (D-05) |
+| R-13 | Comportements supposés, non vérifiés sur AirSim : montée et vitesse du décollage (3 m, 0,5 m/s), vitesse d'atterrissage (0,5 m/s), fin de `moveByVelocity` (vol stationnaire), `goHome` (retour à l'altitude courante), repère de `simGetVehiclePose`, textes d'erreur hors capteurs | fidélité | vérifier sur une machine où `parking_v2` tourne |
 
 ---
 
@@ -407,11 +414,13 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | --- | --- | --- | --- |
 | D-01 | 2026-12-16 | Base moteur : fork Horizon `bluesmart-robotics/horizon` | acté |
 | D-02 | 2026-12-16 | Physique, contrôle, capteurs non visuels et API dans un processus séparé `rsim-core` | proposé |
-| D-03 | — | AirLib en FFI (A) ou portage Rust (B) — recommandé : B | à trancher en Phase 1 |
+| D-03 | 2026-12-16 | Portage Rust (B) : physique, contrôleur et capteurs réécrits avec les paramètres d'AirSim | acté |
 | D-04 | — | Valeur de `O_mc` (origine NED dans le monde) | Phase 5 |
 | D-05 | — | Tolérance de trajectoire RSim vs `parking_v2` : comparer d'abord le contrôleur (temps d'aller-retour 10 m ≈ 6,0 / 6,6 s, dépassement ≈ 2,2 m), la scène plus tard | à fixer en Phase 1 |
 | D-06 | 2026-12-16 | Pont jeu : socket de contrôle ou API `/api/v1` pour le prototype, puis **mod natif** ou crate `horizon-rsim` | proposé |
 | D-07 | 2026-12-16 | Machine cible = le portable (i5-8350U, UHD 620, 7,8 Go) ; critère de succès : 4 drones et leurs caméras sans plantage | proposé |
+| D-08 | 2026-12-16 | rsim-core dans un dépôt séparé (`C:\Users\LENOVO\dev\rsim`), un seul crate `rsim-core` (bibliothèque + exécutable `rsim`) pour l'instant | acté |
+| D-09 | 2026-12-16 | Simulateur MATLAB Safran/Novalta hors périmètre | acté |
 
 ---
 
