@@ -8,13 +8,13 @@ travail et décisions. On le met à jour à chaque décision (voir § 11).
 
 | | |
 | --- | --- |
-| Statut | Phase 2 terminée (voir [PHASE2-RESULTATS.md](PHASE2-RESULTATS.md)) ; Phase 3 à lancer |
+| Statut | Phase 3 terminée (voir [PHASE3-RESULTATS.md](PHASE3-RESULTATS.md)) ; Phase 4 (caméras) à lancer |
 | Dépôt rsim-core | `C:\Users\LENOVO\dev\rsim` (dépôt git local, à publier sous `bluesmart-robotics/rsim`) |
 | Machine cible | portable Intel i5-8350U, Intel UHD 620 intégrée, 7,8 Go de RAM : RSim doit y tourner durablement, caméras comprises |
 | Fork Horizon | https://github.com/bluesmart-robotics/horizon (clone : `C:\Users\LENOVO\dev\horizon`) |
 | Simulateur d'origine | `C:\Users\LENOVO\Downloads\3_Simulateur\3_Simulateur\` (`parking_v2.zip`, `PythonClient.zip`) |
 | Chaîne Rust | rustc / cargo 1.100.1 (le dépôt exige ≥ 1.95, édition 2024), MSVC VS 2022 Community |
-| Dernière mise à jour | 2026-12-16 (fin de Phase 2) |
+| Dernière mise à jour | 2026-12-16 (fin de Phase 3) |
 
 ---
 
@@ -335,12 +335,15 @@ Détails et mesures : [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md).
 `minecraft:oak_leaves` dans le monde réel) ; lidar de test : tous les points sur la géométrie connue.
 48 tests Rust verts. Détails et mesures : [PHASE2-RESULTATS.md](PHASE2-RESULTATS.md).
 
-### Phase 3 — Visualisation dans Horizon
+### Phase 3 — Visualisation dans Horizon (terminée le 2026-12-16)
 
-- [ ] Prototype : poses envoyées par la socket de contrôle (`horizon-ctl`), entités affichées.
-- [ ] Version durable : crate `horizon-rsim` dans le fork, lien direct avec rsim-core.
+- [x] Poses envoyées par la socket de contrôle, une commande par tick, appliquées par le datapack `rsim` à des
+      entités `block_display` (7 pièces par drone, attitude comprise) ; option `--horizon` de rsim (D-13).
+- [~] Version durable : le pont par datapack l'est (aucun code d'Horizon touché, marche aussi en vanilla) ;
+      le mod natif `horizon-rsim` est reporté à la Phase 4, où le rendu des caméras l'exige.
 
-**Acceptation** : les 4 drones bougent dans le jeu en suivant rsim-core, sans saccade visible.
+**Acceptation** : atteinte, 4 drones à 19–20 images/s (une par tick), vérifiés par captures en vol.
+Détails : [PHASE3-RESULTATS.md](PHASE3-RESULTATS.md).
 
 ### Phase 4 — Caméras
 
@@ -410,6 +413,8 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | R-12 | Le contrôleur de RSim est plus vif que `simple_flight` (aller de 10 m : 3,5 s contre 6,0 s ; dépassement 0,4 m contre 2,2 m) | scripts réglés sur AirSim | profil « simple_flight » à caler en Phase 6 (D-05) |
 | R-14 | ~~Demi-blocs, escaliers, clôtures traités comme des cubes pleins~~ | levé | formes tirées des modèles 3D (D-12) ; reste : formes visuelles et non boîtes de collision du jeu (clôture de 1 m et non 1,5 m) |
 | R-15 | Le monde est lu une fois au démarrage, depuis une copie de la sauvegarde | blocs modifiés en jeu non vus | pont avec Horizon en Phase 3 |
+| R-16 | La socket de contrôle n'exécute qu'une commande par tick ; Horizon tombe à 10 images/s après une minute d'inactivité (`inactivityFpsLimit`) | cadence d'affichage | une commande groupée par tick + datapack ; réglage `minimized` dans le dossier de jeu de test |
+| R-17 | La Nightly installée (2026-11-19) n'a pas `camera pose` | captures sans déplacer le joueur | mettre à jour Horizon avant la Phase 4, ou rendu par mod natif |
 | R-13 | Comportements supposés, non vérifiés sur AirSim : montée et vitesse du décollage (3 m, 0,5 m/s), vitesse d'atterrissage (0,5 m/s), fin de `moveByVelocity` (vol stationnaire), `goHome` (retour à l'altitude courante), repère de `simGetVehiclePose`, textes d'erreur hors capteurs | fidélité | vérifier sur une machine où `parking_v2` tourne |
 
 ---
@@ -423,12 +428,13 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | D-03 | 2026-12-16 | Portage Rust (B) : physique, contrôleur et capteurs réécrits avec les paramètres d'AirSim | acté |
 | D-04 | — | Valeur de `O_mc` (origine NED dans le monde) | Phase 5 |
 | D-05 | — | Tolérance de trajectoire RSim vs `parking_v2` : comparer d'abord le contrôleur (temps d'aller-retour 10 m ≈ 6,0 / 6,6 s, dépassement ≈ 2,2 m), la scène plus tard | à fixer en Phase 1 |
-| D-06 | 2026-12-16 | Pont jeu : socket de contrôle ou API `/api/v1` pour le prototype, puis **mod natif** ou crate `horizon-rsim` | proposé |
+| D-06 | 2026-12-16 | Pont jeu : socket de contrôle ou API `/api/v1` pour le prototype, puis **mod natif** ou crate `horizon-rsim` | remplacé par D-13 |
 | D-07 | 2026-12-16 | Machine cible = le portable (i5-8350U, UHD 620, 7,8 Go) ; critère de succès : 4 drones et leurs caméras sans plantage | proposé |
 | D-08 | 2026-12-16 | rsim-core dans un dépôt séparé (`C:\Users\LENOVO\dev\rsim`), un seul crate `rsim-core` (bibliothèque + exécutable `rsim`) pour l'instant | acté |
 | D-09 | 2026-12-16 | Simulateur MATLAB Safran/Novalta hors périmètre | acté |
 | D-10 | 2026-12-16 | Monde lu par un lecteur Anvil autonome dans rsim-core (pas de dépendance aux crates d'Horizon) ; choix via `RSim.World` ou `--world` | acté |
 | D-12 | 2026-12-16 | Forme de chaque état de bloc = son modèle 3D (`blockstates` + `models`), lu dans le jar du jeu, les `.hmod` de l'instance et les sources `--assets` ; éléments inclinés et faces planes vus par les rayons seulement | acté |
+| D-13 | 2026-12-16 | Affichage par socket de contrôle + datapack `rsim` (block_display interpolés), pas de mod natif en Phase 3 ; mod natif réservé aux caméras (Phase 4) | acté |
 | D-11 | 2026-12-16 | Nom de l'outil : « RSim » (repris d'une dictée de « AirSim ») ; à confirmer ou remplacer | proposé |
 
 ---
