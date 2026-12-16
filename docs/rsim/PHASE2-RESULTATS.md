@@ -11,7 +11,8 @@ Code : `C:\Users\LENOVO\dev\rsim` (dépôt git local).
 | Collisions | sol seulement | blocs (axe par axe) et drone contre drone, signalées dans `simGetCollisionInfo` |
 | Capteurs | IMU, baromètre, GPS, magnétomètre | + **télémètres** (`getDistanceSensorData`) et **lidar** (`getLidarData`) |
 | Autres méthodes | — | `simTestLineOfSightToPoint`, `simTestLineOfSightBetweenPoints`, `simGetWorldExtents` |
-| Tests Rust | 29 | **48** (Linux et Windows), clippy sans avertissement |
+| Formes des blocs | — | **modèle 3D de chaque état de bloc** (jeu de base et mods), voir § 3 bis |
+| Tests Rust | 29 | **61** (Linux et Windows), clippy sans avertissement |
 | Compilation (portable) | 34 s | 18,8 s (incrémentale) |
 
 **Acceptation** : atteinte.
@@ -69,14 +70,46 @@ Vol de démonstration sur le portable, avec le client AirSim d'origine, sans mod
 | Ligne de vue vers un point sous le sol | `False` |
 | Atterrissage | posé, télémètre sol à 0,2 m (sa distance minimale) |
 
+## 3 bis. Formes exactes des blocs (complément du 2026-12-16)
+
+Les blocs ne sont plus des cubes de 1 m : chaque état de bloc (`oak_slab[type=top]`,
+`oak_fence[north=true,…]`…) prend la forme de son **modèle 3D**, lu comme le jeu le lit.
+
+- **Lecture** : fichiers `blockstates` (variantes et multipart avec `OR`/`AND`), modèles et chaîne de
+  parents, éléments `from`/`to`, rotations de variante (`x`, `y` par pas de 90°) et rotations d'élément
+  (22,5° ou 45°, avec `rescale`).
+- **Usage** :
+  - les éléments alignés servent aux collisions et aux rayons ;
+  - les éléments inclinés (plantes en croix, torches murales, améthystes) et les faces planes (rails, tapis de feuilles, lichen) ne servent qu'aux rayons. Le drone les traverse, le lidar et les télémètres les voient.
+- **Sources** :
+  - le jar de la version du monde est trouvé tout seul dans `.minecraft\versions\26.3` ;
+  - puis viennent les `.hmod` de l'instance Horizon et les sources `--assets` / `RSim.Assets` (dossier, `.jar`, `.zip`, `.hmod`).
+  - Un mod de contenu Horizon fournit ses propres `assets/` : ses blocs prennent leur forme sans code en plus.
+- **Repli** : les blocs dont le modèle n'a pas d'éléments (rendus à part par le jeu) prennent une forme connue : coffre 14/16, lit 9/16, tête, pot décoré, conduit. Les autres sont des cubes pleins. L'air et les fluides sont vides.
+
+Dans ton monde : 182 états de bloc, dont 162 tirés de leur modèle et 20 de repli (air, eau, lave, coffre). Aucun bloc n'est resté sans modèle. Le chargement des modèles prend 0,2 s.
+
+Vérifié par des tests :
+
+| Cas | Résultat attendu et obtenu |
+| --- | --- |
+| Atterrissage sur une dalle du bas | posé à 0,5 m au-dessus du sol |
+| Vol à 0,75 m dans l'axe d'un poteau ajouté par un mod (`.hmod` d'essai) | passe au-dessus des dalles, s'arrête contre le poteau (`mon_mod:poteau`) au millimètre |
+| Même vol décalé d'un mètre | évite le poteau, s'arrête contre le mur plein |
+| Vol à 0,25 m | bute sur le bord des dalles |
+| Rayons verticaux sur un escalier | 0,5 m sur la partie basse, 1 m sur la marche |
+| Jar 26.3 réel | pierre et feuilles pleines, dalle 1/2, escalier 3/4, porte 3/16, clôture fine, herbe sans collision, eau vide |
+
+La démo dans ton monde donne les mêmes résultats de vol. Le lidar distingue 44 à 46 surfaces au lieu de 13, parce que les plantes sont maintenant vues.
+
 ## 4. Ressources sur le portable
 
 Mesure pendant le vol de démonstration, monde chargé, sur 134 s :
 
 | | Phase 1 (sol plat, 4 drones) | Phase 2 (monde réel, 1 drone + lidar) |
 | --- | --- | --- |
-| CPU | 0,7 % d'un cœur | **0,4 % d'un cœur** (0,59 s de CPU en 134 s) |
-| Mémoire | 5 Mo | **10 Mo, 18 Mo au pic** |
+| CPU | 0,7 % d'un cœur | **0,4 % d'un cœur** (0,59 s de CPU en 134 s) ; 0,8 % avec les formes exactes |
+| Mémoire | 5 Mo | **10 Mo, 18 Mo au pic** (inchangé avec les formes exactes) |
 
 Le lidar et le monde voxel restent négligeables, loin devant les 1,3 à 1,8 Go et le cœur entier occupés par `parking_v2`.
 
@@ -85,7 +118,7 @@ Le lidar et le monde voxel restent négligeables, loin devant les 1,3 à 1,8 Go 
 | Sujet | Choix | Pourquoi |
 | --- | --- | --- |
 | Lecture du monde | lecteur Anvil autonome dans rsim-core, sans dépendre des crates d'Horizon | Horizon écrit des fichiers Minecraft standard ; rsim-core reste léger et compile seul |
-| Blocs traversables | liste de noms (air, fluides, végétation basse, torches, rails, tapis, pousses) ; tout autre bloc est un cube plein de 1 m | simple et prévisible ; les demi-blocs et escaliers restent des cubes pleins (R-14) |
+| Formes des blocs | modèle 3D de chaque état de bloc (D-12) ; liste de blocs traversables gardée en repli sans modèles | demandé : les blocs non pleins et les blocs des mods gardent leur vraie forme |
 | Scène de boîtes | coordonnées en mètres NED, sol optionnel | écrire des scènes de test sans passer par Minecraft |
 | `simGetWorldExtents` | deux `GeoPoint` (min, max) des blocs chargés ; ±10 km pour le sol plat | format attendu par le client AirSim |
 | Télémètre sans obstacle | renvoie `MaxDistance` | comportement d'AirSim |
@@ -94,7 +127,8 @@ Le lidar et le monde voxel restent négligeables, loin devant les 1,3 à 1,8 Go 
 
 ## 6. Limites et suites
 
-- Les demi-blocs, escaliers, clôtures et portes sont traités comme des cubes pleins (R-14). On pourra ajouter leurs formes si une scène en dépend.
+- Les formes viennent des modèles visuels, pas des boîtes de collision du jeu. La clôture a la hauteur de son modèle (1 m), pas les 1,5 m de sa collision dans le jeu. Le drone heurte les torches et les panneaux comme des objets réels.
+- Un élément de modèle qui déborde de sa case n'est vu par les rayons que dans les cases que le rayon traverse. Les collisions, elles, regardent les cases voisines.
 - Les objets de scène (`simListSceneObjects`, `simGetObjectPose`, …) attendent la Phase 5. Les images et les caméras attendent la Phase 4.
 - Le monde est lu au démarrage. Les blocs modifiés en jeu pendant une simulation ne sont pas vus avant la Phase 3 (pont avec Horizon).
 - La sauvegarde Horizon est lue en copie. Il vaut mieux lire une copie qu'une sauvegarde ouverte dans le jeu.

@@ -328,6 +328,7 @@ Détails et mesures : [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md).
 - [x] Lecture des blocs d'un monde Horizon : lecteur Anvil autonome dans rsim-core (D-10), régions dans un
       rayon autour de l'origine ; aussi une scène de boîtes en mètres NED pour les tests.
 - [x] Collisions drone/blocs et drone/drone ; `simGetCollisionInfo` (nom du bloc ou du drone, normale).
+- [x] Forme exacte des blocs non pleins et des blocs de mods, d'après leurs modèles 3D (D-12).
 - [x] Télémètres et lidar par DDA ; `simTestLineOfSight*`, `simGetWorldExtents`.
 
 **Acceptation** : atteinte. Mur : le drone s'arrête et la collision est signalée (test, et
@@ -407,7 +408,7 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | R-10 | Aucune collision détectée dans `parking_v2` ; comportement réel du sol inconnu | référence de scène, `land`, `simGetCollisionInfo` | revérifier sur une machine où le rendu tient |
 | R-11 | ~~Second `settings.json` du projet Safran~~ | hors périmètre | simulateur MATLAB écarté du portage (2026-12-16) |
 | R-12 | Le contrôleur de RSim est plus vif que `simple_flight` (aller de 10 m : 3,5 s contre 6,0 s ; dépassement 0,4 m contre 2,2 m) | scripts réglés sur AirSim | profil « simple_flight » à caler en Phase 6 (D-05) |
-| R-14 | Demi-blocs, escaliers, clôtures, portes traités comme des cubes pleins ; liste des blocs traversables tenue à la main | collisions et télémètres faux près de ces blocs | ajouter les formes si une scène en dépend (Phase 5) |
+| R-14 | ~~Demi-blocs, escaliers, clôtures traités comme des cubes pleins~~ | levé | formes tirées des modèles 3D (D-12) ; reste : formes visuelles et non boîtes de collision du jeu (clôture de 1 m et non 1,5 m) |
 | R-15 | Le monde est lu une fois au démarrage, depuis une copie de la sauvegarde | blocs modifiés en jeu non vus | pont avec Horizon en Phase 3 |
 | R-13 | Comportements supposés, non vérifiés sur AirSim : montée et vitesse du décollage (3 m, 0,5 m/s), vitesse d'atterrissage (0,5 m/s), fin de `moveByVelocity` (vol stationnaire), `goHome` (retour à l'altitude courante), repère de `simGetVehiclePose`, textes d'erreur hors capteurs | fidélité | vérifier sur une machine où `parking_v2` tourne |
 
@@ -427,6 +428,7 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | D-08 | 2026-12-16 | rsim-core dans un dépôt séparé (`C:\Users\LENOVO\dev\rsim`), un seul crate `rsim-core` (bibliothèque + exécutable `rsim`) pour l'instant | acté |
 | D-09 | 2026-12-16 | Simulateur MATLAB Safran/Novalta hors périmètre | acté |
 | D-10 | 2026-12-16 | Monde lu par un lecteur Anvil autonome dans rsim-core (pas de dépendance aux crates d'Horizon) ; choix via `RSim.World` ou `--world` | acté |
+| D-12 | 2026-12-16 | Forme de chaque état de bloc = son modèle 3D (`blockstates` + `models`), lu dans le jar du jeu, les `.hmod` de l'instance et les sources `--assets` ; éléments inclinés et faces planes vus par les rayons seulement | acté |
 | D-11 | 2026-12-16 | Nom de l'outil : « RSim » (repris d'une dictée de « AirSim ») ; à confirmer ou remplacer | proposé |
 
 ---
