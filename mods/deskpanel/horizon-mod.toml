@@ -1,0 +1,31 @@
+id = "deskpanel"
+name = "Desk Panel"
+version = "0.1.0"
+description = "Shows a Windows window live on a panel in the world. Prototype: one panel, no input."
+authors = ["Blue Smart Robotics"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+# The exact Horizon build this compiles against. These three are placeholders:
+# `cargo horizon-mod update` writes the real pins (README.md).
+[native]
+game = "26.3"
+horizon = "0000000000000000000000000000000000000000"
+mixins = "0000000000000000000000000000000000000000"
+
+# Ask the frame to keep the world's depth while a panel is shown, so blocks can hide it.
+[[native.mixin]]
+id = "needs"
+target = "horizon_mod_render::render::render_needs"
+kind = "HEAD"
+helper = "src/mixins/render_needs.rs"
+bindings = [{ name = "needs", ty = "&mut RenderNeeds", value = "needs" }]
+
+# Draw the panel once the world is drawn, before the hand and the HUD.
+[[native.mixin]]
+id = "draw"
+target = "horizon_mod_render::render::world_drawn"
+kind = "HEAD"
+helper = "src/mixins/world_drawn.rs"
+bindings = [{ name = "world", ty = "&mut WorldDrawn<'_>", value = "world" }]
