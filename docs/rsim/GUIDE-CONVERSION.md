@@ -8,13 +8,13 @@ travail et décisions. On le met à jour à chaque décision (voir § 11).
 
 | | |
 | --- | --- |
-| Statut | Phase 1 terminée (voir [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md)) ; Phase 2 à lancer |
+| Statut | Phase 2 terminée (voir [PHASE2-RESULTATS.md](PHASE2-RESULTATS.md)) ; Phase 3 à lancer |
 | Dépôt rsim-core | `C:\Users\LENOVO\dev\rsim` (dépôt git local, à publier sous `bluesmart-robotics/rsim`) |
 | Machine cible | portable Intel i5-8350U, Intel UHD 620 intégrée, 7,8 Go de RAM : RSim doit y tourner durablement, caméras comprises |
 | Fork Horizon | https://github.com/bluesmart-robotics/horizon (clone : `C:\Users\LENOVO\dev\horizon`) |
 | Simulateur d'origine | `C:\Users\LENOVO\Downloads\3_Simulateur\3_Simulateur\` (`parking_v2.zip`, `PythonClient.zip`) |
 | Chaîne Rust | rustc / cargo 1.100.1 (le dépôt exige ≥ 1.95, édition 2024), MSVC VS 2022 Community |
-| Dernière mise à jour | 2026-12-16 |
+| Dernière mise à jour | 2026-12-16 (fin de Phase 2) |
 
 ---
 
@@ -267,8 +267,10 @@ Points d'attention :
 
 - **IMU ×3** et **baromètre** : modèles de bruit d'AirSim (marche aléatoire, stabilité de biais
   avec constante de temps), paramètres lus dans `settings.json` (§ 2.3). Graine par capteur.
-- **Lidar / distance** (si besoin) : rayons parcourus case par case (DDA voxel) dans le monde.
-  Coût négligeable devant un rendu.
+- **Lidar / distance** : rayons parcourus case par case (DDA voxel) dans le monde, et contre les
+  autres drones. Télémètre : `MinDistance` 0,2 m, `MaxDistance` 40 m, renvoie le maximum sans obstacle.
+  Lidar : balayage calculé à l'appel (points balayés depuis l'appel précédent, au plus un tour).
+  Coût mesuré : 0,4 % d'un cœur avec un lidar de 100 000 points/s.
 
 ### 7.2 Caméras rendues par Horizon
 
@@ -321,15 +323,16 @@ dans `C:\Users\LENOVO\dev\rsim-ref\phase0_20261216_2117\` (le dépôt rsim n'exi
 `multi_agent_drone`) vont jusqu'à la demande d'images (Phase 4) ; 29 tests Rust verts, dont le déterminisme.
 Détails et mesures : [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md).
 
-### Phase 2 — Monde voxel
+### Phase 2 — Monde voxel (terminée le 2026-12-16)
 
-- [ ] Lecture des blocs d'un monde Horizon (via `horizon-chunk-store` / `horizon-world`, ou export
-      de la scène).
-- [ ] Collisions drone/blocs et drone/drone ; `simGetCollisionInfo`.
-- [ ] Distance / lidar par DDA si requis par les scripts.
+- [x] Lecture des blocs d'un monde Horizon : lecteur Anvil autonome dans rsim-core (D-10), régions dans un
+      rayon autour de l'origine ; aussi une scène de boîtes en mètres NED pour les tests.
+- [x] Collisions drone/blocs et drone/drone ; `simGetCollisionInfo` (nom du bloc ou du drone, normale).
+- [x] Télémètres et lidar par DDA ; `simTestLineOfSight*`, `simGetWorldExtents`.
 
-**Acceptation** : un drone poussé contre un mur s'arrête et la collision est signalée ; un lidar de
-test retrouve la géométrie connue d'une scène de test.
+**Acceptation** : atteinte. Mur : le drone s'arrête et la collision est signalée (test, et
+`minecraft:oak_leaves` dans le monde réel) ; lidar de test : tous les points sur la géométrie connue.
+48 tests Rust verts. Détails et mesures : [PHASE2-RESULTATS.md](PHASE2-RESULTATS.md).
 
 ### Phase 3 — Visualisation dans Horizon
 
@@ -404,6 +407,8 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | R-10 | Aucune collision détectée dans `parking_v2` ; comportement réel du sol inconnu | référence de scène, `land`, `simGetCollisionInfo` | revérifier sur une machine où le rendu tient |
 | R-11 | ~~Second `settings.json` du projet Safran~~ | hors périmètre | simulateur MATLAB écarté du portage (2026-12-16) |
 | R-12 | Le contrôleur de RSim est plus vif que `simple_flight` (aller de 10 m : 3,5 s contre 6,0 s ; dépassement 0,4 m contre 2,2 m) | scripts réglés sur AirSim | profil « simple_flight » à caler en Phase 6 (D-05) |
+| R-14 | Demi-blocs, escaliers, clôtures, portes traités comme des cubes pleins ; liste des blocs traversables tenue à la main | collisions et télémètres faux près de ces blocs | ajouter les formes si une scène en dépend (Phase 5) |
+| R-15 | Le monde est lu une fois au démarrage, depuis une copie de la sauvegarde | blocs modifiés en jeu non vus | pont avec Horizon en Phase 3 |
 | R-13 | Comportements supposés, non vérifiés sur AirSim : montée et vitesse du décollage (3 m, 0,5 m/s), vitesse d'atterrissage (0,5 m/s), fin de `moveByVelocity` (vol stationnaire), `goHome` (retour à l'altitude courante), repère de `simGetVehiclePose`, textes d'erreur hors capteurs | fidélité | vérifier sur une machine où `parking_v2` tourne |
 
 ---
@@ -421,6 +426,8 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | D-07 | 2026-12-16 | Machine cible = le portable (i5-8350U, UHD 620, 7,8 Go) ; critère de succès : 4 drones et leurs caméras sans plantage | proposé |
 | D-08 | 2026-12-16 | rsim-core dans un dépôt séparé (`C:\Users\LENOVO\dev\rsim`), un seul crate `rsim-core` (bibliothèque + exécutable `rsim`) pour l'instant | acté |
 | D-09 | 2026-12-16 | Simulateur MATLAB Safran/Novalta hors périmètre | acté |
+| D-10 | 2026-12-16 | Monde lu par un lecteur Anvil autonome dans rsim-core (pas de dépendance aux crates d'Horizon) ; choix via `RSim.World` ou `--world` | acté |
+| D-11 | 2026-12-16 | Nom de l'outil : « RSim » (repris d'une dictée de « AirSim ») ; à confirmer ou remplacer | proposé |
 
 ---
 
@@ -429,6 +436,9 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 - **AirLib** : bibliothèque C++ d'AirSim, indépendante d'Unreal (physique, capteurs, contrôleurs,
   API).
 - **simple_flight** : contrôleur de vol intégré d'AirSim (`VehicleType: SimpleFlight`).
+- **AirSim** : simulateur open source de Microsoft (abandonné en 2022) dont `parking_v2` est construit ;
+  c'est son API et son client Python que l'on garde.
+- **RSim** : nom de travail de notre nouvel outil (rsim-core + Horizon), qui remplace `parking_v2`.
 - **NED** : repère North-East-Down utilisé par AirSim.
 - **DDA** : parcours d'un rayon case par case dans une grille de voxels.
 - **Socket de contrôle** : interface texte/JSON du client Horizon, utilisée par `horizon-ctl` et le
