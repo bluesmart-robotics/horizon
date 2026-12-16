@@ -1,0 +1,15 @@
+id = "monoview"
+name = "MonoView"
+version = "0.1.0"
+description = "Affiche une fenêtre de ton PC (MATLAB, figure, navigateur...) ou un écran entier en direct sur un panneau dans le monde."
+authors = ["Blue Smart Robotics"]
+# A native mod: Rust in src/, compiled by the launcher against the game build [native] pins.
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+# `cargo horizon-mod update` moves this pin to the newest build with a signed SDK.
+horizon = "4e51d283a1e00a90c6ae05139a090739ef3a5520"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

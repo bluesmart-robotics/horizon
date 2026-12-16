@@ -1,0 +1,17 @@
+[package]
+name = "mod-monoview"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["capture"]
+# Real window/monitor capture. Without it, every source shows "no signal" (used to check the
+# mod on a machine without capture libraries).
+capture = ["dep:xcap"]
+
+[dependencies]
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command.
+# Other registry dependencies are pinned with `horizon-launcher native-lock .` before building.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+# `wgc`: Windows Graphics Capture, which also sees GPU-drawn windows (MATLAB figures, browsers).
+xcap = { version = "=0.10.1", optional = true, features = ["wgc"] }
