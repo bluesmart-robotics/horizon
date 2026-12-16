@@ -1044,6 +1044,11 @@ pub enum Opt {
     PadRepeatInterval,
     PadInvertX,
     PadInvertY,
+    /// When turning a DualSense turns the view (`PadSettings::gyro`).
+    PadGyro,
+    PadGyroSensitivity,
+    PadGyroInvertX,
+    PadGyroInvertY,
     PadCraftOnServers,
     PadToggleSneak,
     PadMoveDeadzone,

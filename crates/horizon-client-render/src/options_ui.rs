@@ -349,6 +349,10 @@ impl Opt {
             Opt::PadRepeatInterval => "horizon.options.repeat_interval",
             Opt::PadInvertX => "horizon.options.invert_x",
             Opt::PadInvertY => "horizon.options.invert_y",
+            Opt::PadGyro => "horizon.options.gyro",
+            Opt::PadGyroSensitivity => "horizon.options.gyro_sensitivity",
+            Opt::PadGyroInvertX => "horizon.options.gyro_invert_x",
+            Opt::PadGyroInvertY => "horizon.options.gyro_invert_y",
             Opt::PadCraftOnServers => "horizon.options.craft_on_servers",
             Opt::PadToggleSneak => "horizon.options.sneak_button",
             Opt::PadMoveDeadzone => "horizon.options.move_deadzone",
@@ -438,6 +442,7 @@ impl Opt {
             Opt::ChatHeightUnfocused => Kind::Slider(s.chat_height_unfocused),
             Opt::ChatLineSpacing => Kind::Slider(s.chat_line_spacing),
             Opt::PadLookSensitivity => Kind::Slider(s.controller.look_sensitivity),
+            Opt::PadGyroSensitivity => Kind::Slider(s.controller.gyro_sensitivity),
             // A strength is already 0..1: the slider's position is the value.
             Opt::PadVibrationStrength => Kind::Slider(s.controller.vibration_strength),
             Opt::PadImpulseStrength => Kind::Slider(s.controller.impulse_strength),
@@ -748,6 +753,12 @@ impl Opt {
                 ),
             ),
             Opt::PadLookSensitivity => percent(c, f64::from(2.0 * s.controller.look_sensitivity)),
+            Opt::PadGyroSensitivity => percent(
+                c,
+                f64::from(
+                    horizon_client_input::gyro::SENSITIVITY_SPAN * s.controller.gyro_sensitivity,
+                ),
+            ),
             Opt::PadPointerSpeed => percent(c, f64::from(s.controller.pointer_speed)),
             Opt::PadScrollSpeed => percent(c, f64::from(s.controller.scroll_speed / 12.0)),
             Opt::PadRepeatDelay | Opt::PadRepeatInterval => generic(
@@ -954,6 +965,13 @@ impl Opt {
             }),
             Opt::PadInvertX => on_off(s.controller.invert_x),
             Opt::PadInvertY => on_off(s.controller.invert_y),
+            Opt::PadGyroInvertX => on_off(s.controller.gyro_invert_x),
+            Opt::PadGyroInvertY => on_off(s.controller.gyro_invert_y),
+            Opt::PadGyro => tr(match s.controller.gyro {
+                horizon_client_input::gyro::Gyro::Off => "options.off",
+                horizon_client_input::gyro::Gyro::Using => "horizon.options.gyro.using",
+                horizon_client_input::gyro::Gyro::Always => "horizon.options.gyro.always",
+            }),
             Opt::PadCraftOnServers => on_off(s.controller.craft_on_servers),
             Opt::PadToggleSneak => tr(if s.controller.toggle_sneak {
                 "options.key.toggle"
@@ -1062,6 +1080,7 @@ impl Opt {
             Opt::ChatHeightUnfocused => s.chat_height_unfocused = v,
             Opt::ChatLineSpacing => s.chat_line_spacing = v,
             Opt::PadLookSensitivity => s.controller.look_sensitivity = v,
+            Opt::PadGyroSensitivity => s.controller.gyro_sensitivity = v,
             Opt::PadPointerSpeed => s.controller.pointer_speed = step(25.0, 300.0) / 100.0,
             Opt::PadScrollSpeed => s.controller.scroll_speed = step(1.0, 36.0),
             Opt::PadRepeatDelay => s.controller.repeat_delay = step(100.0, 1000.0) / 1000.0,
@@ -1298,6 +1317,16 @@ impl Opt {
             }
             Opt::PadInvertX => s.controller.invert_x = !s.controller.invert_x,
             Opt::PadInvertY => s.controller.invert_y = !s.controller.invert_y,
+            Opt::PadGyroInvertX => s.controller.gyro_invert_x = !s.controller.gyro_invert_x,
+            Opt::PadGyroInvertY => s.controller.gyro_invert_y = !s.controller.gyro_invert_y,
+            Opt::PadGyro => {
+                let all = horizon_client_input::gyro::Gyro::ALL;
+                let i = all
+                    .iter()
+                    .position(|g| *g == s.controller.gyro)
+                    .unwrap_or(0) as u8;
+                s.controller.gyro = all[usize::from(next(i, 3))];
+            }
             Opt::PadCraftOnServers => {
                 s.controller.craft_on_servers = !s.controller.craft_on_servers
             }

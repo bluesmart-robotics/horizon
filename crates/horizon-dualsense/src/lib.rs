@@ -1,6 +1,6 @@
 //! Three pads' output reports, built by hand, over hidapi (docs/controllers.md "DualSense
 //! output" and "Xbox One and DualShock 4 output"). Gilrs keeps reading the pads; this crate only
-//! writes to them. [`device`] is the DualSense's: the compatible-vibration motors, the adaptive
+//! writes to them, and reads a DualSense's gyro ([`motion`]), which gilrs has no events for. [`device`] is the DualSense's: the compatible-vibration motors, the adaptive
 //! triggers, the lightbar and the player LEDs. [`xbox`] is an Xbox One pad's: its two handles and
 //! the two impulse triggers. [`dualshock`] is a DualShock 4's: its two handles. On iOS the crate
 //! builds without hidapi, which has no backend there: the links never open.
@@ -18,6 +18,8 @@ pub mod haptics;
 #[cfg(target_os = "ios")]
 #[path = "haptics_stub.rs"]
 pub mod haptics;
+/// The DualSense's gyro, read from its input reports (docs/controllers.md "Gyro aim").
+pub mod motion;
 #[cfg(not(target_os = "ios"))]
 mod retry;
 pub mod trigger;

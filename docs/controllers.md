@@ -776,6 +776,10 @@ pointerSpeed:1
 scrollSpeed:12
 repeatDelay:0.35
 repeatInterval:0.09
+gyroAim:off
+gyroSensitivity:0.25
+gyroInvertX:false
+gyroInvertY:false
 bind_key.jump:east
 playInBackground:false
 radialMode:hold
@@ -849,7 +853,7 @@ macOS gilrs has no force feedback, so it is silently skipped there.
 ## DualSense output
 
 Gilrs only reads the pads. A DualSense (054c:0ce6, the Edge 054c:0df2) is also
-written to directly, over HID: the `horizon-dualsense` crate builds its output
+written to directly, over HID (and its gyro read there: "Gyro aim"): the `horizon-dualsense` crate builds its output
 report and [hidapi](https://crates.io/crates/hidapi) (MIT, bundling the C
 hidapi under its BSD option) sends it: hidraw on Linux, IOKit on macOS (opened
 shared, so gilrs keeps reading the same pad), the HID API on Windows.
@@ -1078,6 +1082,74 @@ flags), the pad reporting a feedback and a weapon trigger effect as active,
 and the writer thread. Verified against the references only: everything
 else, the flag-less stop, the attenuation and LED reset reports, and all of
 Bluetooth.
+
+## Gyro aim
+
+Turning a DualSense turns the view, as moving a mouse does: the right stick
+makes the wide turn and the hands finish the aim. Off by default; "Gyro Aim"
+in Controller Settings > General, under its own group:
+
+- **Gyro Aim**: Off, While Using an Item (a drawn bow or crossbow, a raised
+  spyglass or shield, anything `key.use` holds in use) or Always
+  (`gyroAim:off|using|always`).
+- **Gyro Sensitivity**: view degrees per degree of the pad, 0 to 400%
+  (`gyroSensitivity`, 0..1 as the stick's; the default 0.25 is 100%: the view
+  turns exactly as far as the pad).
+- **Invert Gyro X / Y** (`gyroInvertX`, `gyroInvertY`), apart from the
+  stick's: a player who inverts the stick seldom wants the gyro inverted.
+
+How it works:
+
+- **Reading.** Gilrs has no sensor events, so the gyro comes from the pad's
+  input reports over the HID handle the output already holds
+  (`horizon-dualsense/src/motion.rs`): the three rates at byte 15 of the
+  state block, the accelerometer at 21 and the sensors' clock at 27, in
+  thirds of a microsecond. While a setting wants the gyro, the output's thread
+  reads the queued reports every 4 ms (the pad sends one every 4 ms over
+  USB); the report a write's probe takes from the queue counts too, so none
+  is skipped. With Gyro Aim off the thread reads nothing more than before.
+- **Scale.** Feature report 0x05 holds the factory's calibration: each axis
+  turned at a known speed both ways. A count is `(speed plus + speed minus) /
+  (|plus - bias| + |minus - bias|)` degrees per second, about 0.061; an axis
+  whose pair gives nothing near that (a clone's empty report) keeps the
+  nominal 2048 degrees per second over the 16-bit range.
+- **Time.** Rates are added up over the pad's own clock, not the thread's or
+  the frame's, so a late read or a long frame turns the view by what the pad
+  really turned. Reports more than 0.1 s apart aren't joined.
+- **Offset.** A gyro at rest doesn't read zero. Whenever every axis stays
+  within 0.6 degrees per second for a second (a pad on a table or a lap; a
+  hand shakes more), the mean is taken as the offset and subtracted from then
+  on. A new pad starts at zero offset: lay it down for a second if the view
+  drifts.
+- **Tremor.** Under 2 degrees per second the turn is scaled down in
+  proportion (`gyro::TIGHTEN_BELOW`), so a hand's tremor doesn't shake the
+  crosshair and a slow turn still moves it.
+- **When.** Only while the DualSense is the pad playing, in play: not in a
+  menu, under the radial menu's selecting stick, or after the mouse took
+  over. What the pad turned meanwhile is thrown away each frame, so the view
+  never jumps on the way back. It adds to the stick's turn, after a mod's
+  `ControllerLook`, and a spyglass slows it as it does the stick.
+- **Where it doesn't work.** It needs the DualSense's own output link, so not
+  with `HORIZON_CONTROLLER_OUTPUT=0`, not over Bluetooth on macOS and Windows
+  without `HORIZON_DUALSENSE_BT=1`, and not for a splitscreen guest whose pad
+  isn't the first DualSense hidapi lists. Other pads with a gyro (DualShock
+  4, Switch Pro) aren't read yet.
+
+Axes are SDL's: X to the pad's right, Y up through its face, Z towards the
+player, rates by the right-hand rule. Pointing the pad up is positive pitch
+and looks up; turning it left is positive yaw and turns left.
+
+| Reference | What it settles |
+| --- | --- |
+| Linux `hid-playstation.c` (GPL), [the sensors patch](https://lore.kernel.org/linux-input/20210117234435.180294-6-roderick@gaikai.com/) and [the bias patch](https://patches.ctt.linaro.org/patch/639889) | the offsets in the input report and in report 0x05, the clock's unit (0.33 µs), 2048 degrees per second of range, the scale's formula |
+| SDL's sensor convention (`SDL_sensor.h`, zlib) | the axes and their signs: **not checked against the source for this pad, to confirm on one** |
+
+Read for facts; no code is copied from them, nor from Controlify (LGPL), whose
+gyro options this follows in spirit only. Verified by unit tests on report
+bytes only: **not yet on a real pad**, so a sign may be the wrong way round
+(Invert Gyro X / Y then puts it right, and the default should be fixed). `cargo run -p
+horizon-dualsense --example dualsense -- gyro` prints what the tracker reads,
+to check the signs and the scale by hand (a quarter turn should read 90).
 
 ## Xbox One and DualShock 4 output
 

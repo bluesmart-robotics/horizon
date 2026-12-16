@@ -136,6 +136,17 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
                 "Opens Steam's keyboard when Steam started the game, and Horizon's otherwise."
             }
         },
+        Opt::PadGyro => match pad.gyro {
+            horizon_client_input::gyro::Gyro::Off => {
+                "Turning the controller doesn't turn the view."
+            }
+            horizon_client_input::gyro::Gyro::Using => {
+                "Turning a DualSense turns the view while you draw a bow, raise a spyglass or use another item."
+            }
+            horizon_client_input::gyro::Gyro::Always => {
+                "Turning a DualSense turns the view whenever you play, along with the right stick."
+            }
+        },
         Opt::PadLightbar => match pad.lightbar {
             gamepad::Lightbar::Health => {
                 "The light on a DualSense or a DualShock 4 shows your health, from green through amber to red."
@@ -227,6 +238,27 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         option(
                             Opt::PadLookDeadzone,
                             "How far the right stick moves before the view turns. Raise it if the view drifts.",
+                        ),
+                    ],
+                ),
+                (
+                    "Gyro Aim",
+                    vec![
+                        option(
+                            Opt::PadGyro,
+                            "Turn the view by turning a DualSense, over USB or Bluetooth.",
+                        ),
+                        option(
+                            Opt::PadGyroSensitivity,
+                            "How far the view turns when the controller turns. By default, exactly as far.",
+                        ),
+                        option(
+                            Opt::PadGyroInvertX,
+                            "Turning the controller turns the view the other way, left and right.",
+                        ),
+                        option(
+                            Opt::PadGyroInvertY,
+                            "Turning the controller turns the view the other way, up and down.",
                         ),
                     ],
                 ),
@@ -428,6 +460,8 @@ impl Item {
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
+            Item::Option(Opt::PadGyroInvertX) => Some(c.gyro_invert_x),
+            Item::Option(Opt::PadGyroInvertY) => Some(c.gyro_invert_y),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
             _ => None,
         }
@@ -1178,6 +1212,7 @@ mod tests {
             (Opt::PadNintendoButtons, 2),
             (Opt::PadKeyboard, 3),
             (Opt::PadLightbar, 3),
+            (Opt::PadGyro, 3),
             (Opt::PadRadialMode, 2),
             (Opt::PadRadialStick, 3),
         ] {
@@ -1213,6 +1248,7 @@ mod tests {
                 Opt::PadNintendoButtons,
                 Opt::PadKeyboard,
                 Opt::PadLightbar,
+                Opt::PadGyro,
                 Opt::PadRadialMode,
                 Opt::PadRadialStick,
             ] {

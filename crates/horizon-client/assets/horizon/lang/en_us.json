@@ -1372,5 +1372,19 @@
   "%s → %s": "%s → %s",
   "Measuring…": "Measuring…",
   "%s FPS · %s low · %s ms · %s score": "%s FPS · %s low · %s ms · %s score",
-  "Settings: %s. Results: average FPS, 1%% low FPS, loading time, and relative score.": "Settings: %s. Results: average FPS, 1%% low FPS, loading time, and relative score."
+  "Settings: %s. Results: average FPS, 1%% low FPS, loading time, and relative score.": "Settings: %s. Results: average FPS, 1%% low FPS, loading time, and relative score.",
+  "horizon.options.gyro": "Gyro Aim",
+  "horizon.options.gyro.using": "While Using an Item",
+  "horizon.options.gyro.always": "Always",
+  "horizon.options.gyro_sensitivity": "Gyro Sensitivity",
+  "horizon.options.gyro_invert_x": "Invert Gyro X",
+  "horizon.options.gyro_invert_y": "Invert Gyro Y",
+  "Gyro Aim": "Gyro Aim",
+  "Turning the controller doesn't turn the view.": "Turning the controller doesn't turn the view.",
+  "Turning a DualSense turns the view while you draw a bow, raise a spyglass or use another item.": "Turning a DualSense turns the view while you draw a bow, raise a spyglass or use another item.",
+  "Turning a DualSense turns the view whenever you play, along with the right stick.": "Turning a DualSense turns the view whenever you play, along with the right stick.",
+  "Turn the view by turning a DualSense, over USB or Bluetooth.": "Turn the view by turning a DualSense, over USB or Bluetooth.",
+  "How far the view turns when the controller turns. By default, exactly as far.": "How far the view turns when the controller turns. By default, exactly as far.",
+  "Turning the controller turns the view the other way, left and right.": "Turning the controller turns the view the other way, left and right.",
+  "Turning the controller turns the view the other way, up and down.": "Turning the controller turns the view the other way, up and down."
 }

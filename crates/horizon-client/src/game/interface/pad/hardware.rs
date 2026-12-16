@@ -55,6 +55,8 @@ pub(super) struct Devices {
     haptics_tried: bool,
     /// What it was last told to show.
     shown: Option<horizon_dualsense::device::State>,
+    /// Whether that output was told to read the pad's gyro (docs/controllers.md "Gyro aim").
+    motion: bool,
     /// While `PadRouter` has the reader and isn't lending it: what `pad status` lists.
     routed: Option<Vec<Value>>,
     /// While `PadRouter` has the reader and isn't lending it: vibrations it hasn't played yet.
@@ -1024,6 +1026,7 @@ impl Game<'_> {
             && self.pad.devices.output.is_none()
         {
             self.pad.devices.output = Some(horizon_dualsense::Link::start());
+            self.pad.devices.motion = false;
         }
         if self.pad.devices.xbox
             && self.pad.in_use
@@ -1052,6 +1055,21 @@ impl Game<'_> {
         let output = self.pad.devices.output.as_ref()?;
         (self.pad.devices.dualsense && self.pad_has_window() && output.open().is_some())
             .then_some(output)
+    }
+
+    /// Degrees the DualSense turned since the last frame (pitch up, yaw left, roll), while it
+    /// is the pad playing and its gyro is read. Taken every frame whatever the game is doing,
+    /// so what the pad turned in a menu, or under the mouse, never reaches the view later.
+    pub(super) fn pad_gyro_turned(&self) -> [f32; 3] {
+        let Some(output) = &self.pad.devices.output else {
+            return [0.0; 3];
+        };
+        let turned = output.take_turn();
+        if self.pad.devices.motion && self.pad.devices.dualsense && self.pad.in_use {
+            turned
+        } else {
+            [0.0; 3]
+        }
     }
 
     /// What the pads show: while playing, the DualSense's triggers feel what their actions do; in
@@ -1103,6 +1121,14 @@ impl Game<'_> {
             {
                 output.set(state);
                 self.pad.devices.shown = Some(state);
+            }
+            // The gyro is read only while a setting uses it.
+            let motion = self.settings.controller.gyro != horizon_client::gyro::Gyro::Off;
+            if self.pad.devices.motion != motion
+                && let Some(output) = &self.pad.devices.output
+            {
+                output.motion(motion);
+                self.pad.devices.motion = motion;
             }
         }
         // The DualShock 4's lightbar, while its own output is open: the same colour, in a report

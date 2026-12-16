@@ -7,6 +7,7 @@ pub mod actions;
 pub mod clipboard;
 pub mod gamepad;
 pub mod gameplay_guide;
+pub mod gyro;
 pub mod held;
 pub mod input;
 pub mod input_queue;

@@ -795,6 +795,12 @@ pub struct PadSettings {
     pub look_sensitivity: f32,
     pub invert_x: bool,
     pub invert_y: bool,
+    /// When turning a DualSense turns the view (docs/controllers.md "Gyro aim").
+    pub gyro: crate::gyro::Gyro,
+    /// 0..1; a quarter turns the view as far as the pad, 1 four times that.
+    pub gyro_sensitivity: f32,
+    pub gyro_invert_x: bool,
+    pub gyro_invert_y: bool,
     pub move_deadzone: f32,
     pub look_deadzone: f32,
     pub trigger_threshold: f32,
@@ -851,6 +857,10 @@ impl Default for PadSettings {
             look_sensitivity: 0.5,
             invert_x: false,
             invert_y: false,
+            gyro: crate::gyro::Gyro::Off,
+            gyro_sensitivity: crate::gyro::DEFAULT_SENSITIVITY,
+            gyro_invert_x: false,
+            gyro_invert_y: false,
             move_deadzone: 0.15,
             look_deadzone: 0.12,
             trigger_threshold: 0.4,
@@ -926,6 +936,10 @@ impl PadSettings {
                 "lookSensitivity" => s.look_sensitivity = unit(s.look_sensitivity),
                 "invertX" => s.invert_x = flag(s.invert_x),
                 "invertY" => s.invert_y = flag(s.invert_y),
+                "gyroAim" => s.gyro = crate::gyro::Gyro::parse(value),
+                "gyroSensitivity" => s.gyro_sensitivity = unit(s.gyro_sensitivity),
+                "gyroInvertX" => s.gyro_invert_x = flag(s.gyro_invert_x),
+                "gyroInvertY" => s.gyro_invert_y = flag(s.gyro_invert_y),
                 "moveDeadzone" => s.move_deadzone = unit(s.move_deadzone).min(DEADZONE_MAX),
                 "lookDeadzone" => s.look_deadzone = unit(s.look_deadzone).min(DEADZONE_MAX),
                 "triggerThreshold" => {
@@ -1065,6 +1079,13 @@ impl PadSettings {
             bool_text(self.craft_on_servers),
             self.guide_detail.name(),
             self.pointer_speed, self.scroll_speed, self.repeat_delay, self.repeat_interval,
+        ));
+        text.push_str(&format!(
+            "gyroAim:{}\ngyroSensitivity:{}\ngyroInvertX:{}\ngyroInvertY:{}\n",
+            self.gyro.name(),
+            self.gyro_sensitivity,
+            bool_text(self.gyro_invert_x),
+            bool_text(self.gyro_invert_y),
         ));
         for (action, button) in &self.bindings {
             text.push_str(&format!(
@@ -2351,6 +2372,9 @@ bind_key.hotbar.2:north
         s.bind("key.sneak", Some(Button::RightStick));
         s.invert_y = true;
         s.look_sensitivity = 0.75;
+        s.gyro = crate::gyro::Gyro::Using;
+        s.gyro_sensitivity = 0.4;
+        s.gyro_invert_y = true;
         s.glyphs = GlyphStyle::PlayStation;
         s.nintendo_letters = !s.nintendo_letters;
         s.guide_detail = GuideDetail::Basic;

@@ -1,7 +1,7 @@
 //! Plays each output on a real DualSense and reads back what the pad reports, so a change to the
 //! reports can be checked without the game:
 //!
-//!     cargo run -p horizon-dualsense --example dualsense -- [status|rumble|lightbar|leds|triggers|link|all|watch]
+//!     cargo run -p horizon-dualsense --example dualsense -- [status|rumble|lightbar|leds|triggers|link|gyro|all|watch]
 //!
 //! The pad's input report carries the triggers' active effect, and its accelerometer and gyro
 //! pick up the motors, so `rumble` measures the shake against the pad lying still.
@@ -58,6 +58,9 @@ fn main() {
     drop(pad);
     if all || what == "link" {
         link();
+    }
+    if what == "gyro" {
+        gyro();
     }
 }
 
@@ -273,4 +276,30 @@ fn link() {
     std::thread::sleep(Duration::from_millis(600));
     drop(link);
     println!("  dropped: triggers released");
+}
+
+/// What the game's tracker reads for 20 s: lay the pad down for a second first (it takes its
+/// offset), then turn it. Pointing it up should count pitch up, turning it left yaw up, and a
+/// quarter turn should add 90.
+fn gyro() {
+    println!("gyro:");
+    let link = Link::start();
+    let start = Instant::now();
+    while link.open().is_none() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("  open over {:?}", link.open());
+    link.motion(true);
+    let mut total = [0.0f32; 3];
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(200));
+        let turned = link.take_turn();
+        for (sum, turn) in total.iter_mut().zip(turned) {
+            *sum += turn;
+        }
+        println!(
+            "  pitch {:8.2} yaw {:8.2} roll {:8.2}   (+{:6.2} {:6.2} {:6.2})",
+            total[0], total[1], total[2], turned[0], turned[1], turned[2]
+        );
+    }
 }

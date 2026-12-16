@@ -1,5 +1,6 @@
 //! The pad over hidapi, and the thread that writes to it: writes block (a Bluetooth report can
 //! take milliseconds), so the game only hands over what the pad should do.
+use crate::motion;
 #[cfg(not(target_os = "ios"))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
 #[cfg(not(target_os = "ios"))]
@@ -31,6 +32,8 @@ pub struct DualSense {
     device: HidDevice,
     transport: Transport,
     vibration: Vibration,
+    /// The gyro's scale, from the pad's own calibration report.
+    calibration: motion::Calibration,
     /// The Bluetooth report's sequence number.
     seq: u8,
 }
@@ -77,10 +80,17 @@ impl DualSense {
                 _ => None,
             };
             let vibration = Vibration::of(info.product_id(), version);
+            let mut factory = [0; 64];
+            factory[0] = motion::CALIBRATION_REPORT;
+            let calibration = match device.get_feature_report(&mut factory) {
+                Ok(n) => motion::Calibration::parse(&factory[..n.min(factory.len())]),
+                Err(_) => motion::Calibration::NOMINAL,
+            };
             DualSense {
                 device,
                 transport,
                 vibration,
+                calibration,
                 seq: 0,
             }
         }))
@@ -88,6 +98,11 @@ impl DualSense {
 
     pub fn transport(&self) -> Transport {
         self.transport
+    }
+
+    /// The gyro's scale ([`motion::Calibration::NOMINAL`] when the pad gave none).
+    pub fn calibration(&self) -> motion::Calibration {
+        self.calibration
     }
 
     pub fn write(&mut self, out: &Output) -> HidResult<()> {
@@ -136,6 +151,7 @@ pub type Rumble = Vec<([u8; 2], Duration)>;
 enum Message {
     State(State),
     Rumble(Rumble),
+    Motion(bool),
     Scan,
 }
 
@@ -145,6 +161,7 @@ pub struct Link {
     tx: Option<Sender<Message>>,
     /// 0: no pad open, else 1 + the transport.
     open: Arc<AtomicU8>,
+    motion: motion::Shared,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -159,14 +176,17 @@ impl Link {
         let (tx, rx) = mpsc::channel();
         let open = Arc::new(AtomicU8::new(0));
         let shown = open.clone();
+        let motion = motion::Shared::default();
+        let tracker = motion.clone();
         let thread = std::thread::Builder::new()
             .name("dualsense".into())
-            .spawn(move || Writer::new(shown).run(rx))
+            .spawn(move || Writer::new(shown, tracker).run(rx))
             .map_err(|e| log::warn!("Horizon: DualSense output: {e}"))
             .ok();
         Link {
             tx: Some(tx),
             open,
+            motion,
             thread,
         }
     }
@@ -182,6 +202,7 @@ impl Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
+            motion: motion::Shared::default(),
             thread: None,
         }
     }
@@ -208,6 +229,18 @@ impl Link {
     /// Play a vibration, replacing the one playing.
     pub fn rumble(&self, rumble: Rumble) {
         self.send(Message::Rumble(rumble));
+    }
+
+    /// Read the pad's gyro from now on, or stop: while on, the thread reads the pad's input
+    /// reports every few milliseconds and [`Link::take_turn`] gives how far it turned.
+    pub fn motion(&self, on: bool) {
+        self.send(Message::Motion(on));
+    }
+
+    /// Degrees the pad turned since the last call (pitch up, yaw left, roll); zero while the
+    /// gyro isn't read or no pad is open.
+    pub fn take_turn(&self) -> [f32; 3] {
+        self.motion.with(motion::Tracker::take)
     }
 
     fn send(&self, message: Message) {
@@ -249,7 +282,18 @@ struct Writer {
     retry_budget: RetryBudget,
     scans_left: u32,
     next_scan: Instant,
+    /// Whether the game wants the gyro, and where its readings go.
+    motion: bool,
+    tracker: motion::Shared,
 }
+
+/// How often the pad's input reports are read while the gyro is wanted. The pad sends one
+/// every 4 ms over USB and hidapi queues those in between, so this only bounds the delay.
+#[cfg(not(target_os = "ios"))]
+const MOTION_INTERVAL: Duration = Duration::from_millis(4);
+/// The most reports one read takes, so a pad flooding them can't keep the thread from writing.
+#[cfg(not(target_os = "ios"))]
+const DRAIN_MAX: usize = 64;
 
 #[cfg(not(target_os = "ios"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -302,7 +346,7 @@ impl Handle for DualSense {
 
 #[cfg(not(target_os = "ios"))]
 impl Writer {
-    fn new(open: Arc<AtomicU8>) -> Self {
+    fn new(open: Arc<AtomicU8>, tracker: motion::Shared) -> Self {
         Writer {
             api: None,
             pad: None,
@@ -315,6 +359,8 @@ impl Writer {
             retry_budget: RetryBudget::default(),
             scans_left: 1,
             next_scan: Instant::now(),
+            motion: false,
+            tracker,
         }
     }
 
@@ -329,6 +375,7 @@ impl Writer {
                 self.step_end,
                 (self.pad.is_none() && self.scans_left > 0).then_some(self.next_scan),
                 waiting.then(|| now + Duration::from_millis(250)),
+                (self.motion && self.pad.is_some()).then(|| now + MOTION_INTERVAL),
             ]
             .into_iter()
             .flatten()
@@ -343,6 +390,16 @@ impl Writer {
                     self.rumble = rumble;
                     self.rumble.reverse();
                     self.step_end = None;
+                }
+                Ok(Message::Motion(on)) => {
+                    self.motion = on;
+                    // Reports queued while nobody read them are old: they go unread into the
+                    // next stretch, which starts at the first one after this.
+                    self.tracker.with(motion::Tracker::pause);
+                    if on {
+                        self.read_motion(false);
+                    }
+                    continue;
                 }
                 Ok(Message::Scan) => {
                     self.retry_budget.reset();
@@ -360,6 +417,9 @@ impl Writer {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.watch_animation();
+            if self.motion {
+                self.read_motion(true);
+            }
             self.advance_rumble();
             self.flush();
         }
@@ -395,6 +455,7 @@ impl Writer {
                 log::info!("DualSense output over {:?}", pad.transport());
                 self.open
                     .store(1 + pad.transport() as u8, Ordering::Relaxed);
+                self.tracker.with(|t| t.opened(pad.calibration()));
                 self.lights = match pad.transport() {
                     Transport::Usb => Lights::Ready,
                     Transport::Bluetooth => {
@@ -418,16 +479,41 @@ impl Writer {
 
     /// Over Bluetooth, read the pad's clock until its connection animation is over.
     fn watch_animation(&mut self) {
-        let (Lights::Waiting(deadline), Some(pad)) = (self.lights, self.pad.as_ref()) else {
+        let Lights::Waiting(deadline) = self.lights else {
             return;
         };
+        let Some(clock) = self.drain(self.motion) else {
+            return;
+        };
+        let over = match clock {
+            Some(clock) => clock >= ANIMATION_OVER,
+            // No full report to read the clock from: as SDL, take it as over.
+            None => Instant::now() >= deadline,
+        };
+        if over {
+            self.lights = Lights::Ready;
+        }
+    }
+
+    /// Read every input report waiting, handing their sensors to the tracker when `track`.
+    /// The newest Bluetooth clock among them (`Some(None)`: none had one), or `None` when the
+    /// read failed and the pad was dropped.
+    fn drain(&mut self, track: bool) -> Option<Option<u32>> {
+        let pad = self.pad.as_ref()?;
         let mut buf = [0; 80];
         let mut clock = None;
         let mut failed = None;
-        loop {
+        let mut samples = Vec::new();
+        for _ in 0..DRAIN_MAX {
             match pad.read(&mut buf, 0) {
                 Ok(0) => break,
-                Ok(n) => clock = bluetooth_clock(&buf[..n]).or(clock),
+                Ok(n) => {
+                    let report = &buf[..n.min(buf.len())];
+                    clock = bluetooth_clock(report).or(clock);
+                    if track && let Some(sample) = motion::sample(report) {
+                        samples.push(sample);
+                    }
+                }
                 Err(e) => {
                     failed = Some(e.to_string());
                     break;
@@ -436,15 +522,19 @@ impl Writer {
         }
         if let Some(why) = failed {
             self.lost(&why);
-            return;
+            return None;
         }
-        let over = match clock {
-            Some(clock) => clock >= ANIMATION_OVER,
-            // No full report to read the clock from: as SDL, take it as over.
-            None => Instant::now() >= deadline,
-        };
-        if over {
-            self.lights = Lights::Ready;
+        if !samples.is_empty() {
+            self.tracker
+                .with(|t| samples.into_iter().for_each(|s| t.feed(s)));
+        }
+        Some(clock)
+    }
+
+    /// The gyro's readings since the last read; with `track` off they are thrown away.
+    fn read_motion(&mut self, track: bool) {
+        if self.pad.is_some() {
+            self.drain(track);
         }
     }
 
@@ -522,7 +612,15 @@ impl Writer {
         };
         let mut buf = [0; 80];
         let failed = match pad.read(&mut buf, 0) {
-            Ok(_) => None,
+            Ok(n) => {
+                // The report this takes from the queue still counts for the gyro.
+                if self.motion
+                    && let Some(sample) = motion::sample(&buf[..n.min(buf.len())])
+                {
+                    self.tracker.with(|t| t.feed(sample));
+                }
+                None
+            }
             Err(e) => Some(e.to_string()),
         };
         match failed {
@@ -560,6 +658,7 @@ impl Writer {
         self.pad = None;
         self.sent = None;
         self.lights = Lights::Ready;
+        self.tracker.with(motion::Tracker::pause);
         self.open.store(0, Ordering::Relaxed);
         let now = Instant::now();
         if let Some(next_scan) = self.retry_budget.reopen_at(now, Duration::ZERO) {
@@ -587,6 +686,8 @@ mod tests {
         reads: Arc<AtomicUsize>,
         read_fails: bool,
         write_fails: bool,
+        /// Input reports waiting to be read, oldest first.
+        queued: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
     }
 
     impl Handle for FakePad {
@@ -601,14 +702,19 @@ mod tests {
             }
         }
 
-        fn read(&self, _buf: &mut [u8], _millis: i32) -> HidResult<usize> {
+        fn read(&self, buf: &mut [u8], _millis: i32) -> HidResult<usize> {
             self.reads.fetch_add(1, Ordering::Relaxed);
             if self.read_fails {
-                Err(hidapi::HidError::HidApiError {
+                return Err(hidapi::HidError::HidApiError {
                     message: "gone".into(),
-                })
-            } else {
-                Ok(0)
+                });
+            }
+            match self.queued.lock().unwrap().pop_front() {
+                Some(report) => {
+                    buf[..report.len()].copy_from_slice(&report);
+                    Ok(report.len())
+                }
+                None => Ok(0),
             }
         }
     }
@@ -620,14 +726,63 @@ mod tests {
     ) -> (Writer, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let writes = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
-        let mut writer = Writer::new(open.clone());
+        let mut writer = Writer::new(open.clone(), motion::Shared::default());
         writer.pad = Some(Box::new(FakePad {
             writes: writes.clone(),
             reads: reads.clone(),
             read_fails,
             write_fails,
+            queued: Default::default(),
         }));
         (writer, writes, reads)
+    }
+
+    /// A USB input report: `yaw` counts of gyro at `clock`.
+    fn turning(yaw: i16, clock: u32) -> Vec<u8> {
+        let mut report = vec![0; 64];
+        report[0] = 0x01;
+        report[1 + 17..1 + 19].copy_from_slice(&yaw.to_le_bytes());
+        report[1 + 27..1 + 31].copy_from_slice(&clock.to_le_bytes());
+        report
+    }
+
+    #[test]
+    fn the_gyro_is_read_only_while_wanted_and_a_write_loses_none_of_it() {
+        let open = Arc::new(AtomicU8::new(1));
+        let shared = motion::Shared::default();
+        // 1000 counts of yaw, 61 degrees per second at the nominal scale, 4 ms a report.
+        let reports: Vec<_> = (0..6u32).map(|i| turning(1000, i * 12_000)).collect();
+        let pad = |reports: &[Vec<u8>]| -> Option<Box<dyn Handle>> {
+            Some(Box::new(FakePad {
+                writes: Default::default(),
+                reads: Default::default(),
+                read_fails: false,
+                write_fails: false,
+                queued: std::sync::Mutex::new(reports.iter().cloned().collect()),
+            }))
+        };
+        let mut writer = Writer::new(open, shared.clone());
+        // Not wanted: a write's probe takes a report, and nothing turns.
+        writer.pad = pad(&reports);
+        writer.flush();
+        assert_eq!(shared.with(motion::Tracker::take), [0.0; 3]);
+        // Wanted: two reports are read, then a write's probes take the next two, then the
+        // rest are read. Five steps of 4 ms in all, none skipped.
+        writer.pad = pad(&reports[..2]);
+        writer.motion = true;
+        writer.sent = None;
+        writer.read_motion(true);
+        writer.pad = pad(&reports[2..]);
+        writer.flush();
+        writer.read_motion(true);
+        let step = 1000.0 * 2048.0 / 32767.0 * 0.004;
+        let yaw = shared.with(motion::Tracker::take)[1];
+        assert!((yaw - 5.0 * step).abs() < 1e-3, "{yaw}");
+        // The pad goes: what it turned since isn't kept for the next one.
+        writer.pad = pad(&[turning(1000, 84_000), turning(1000, 96_000)]);
+        writer.read_motion(true);
+        writer.lost("gone");
+        assert_eq!(shared.with(motion::Tracker::take), [0.0; 3]);
     }
 
     #[test]

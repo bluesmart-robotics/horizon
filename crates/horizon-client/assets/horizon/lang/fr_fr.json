@@ -1011,5 +1011,19 @@
   "horizon.options.block_vibration": "Retour haptique de Bedrock",
   "horizon.options.impulse_triggers": "Gâchettes à impulsion",
   "A tick when you break a block and a short buzz when you split a stack, as in Bedrock.": "Quand vous cassez un bloc, il vibre, et une courte vibration quand vous partagez un tas, comme dans Bedrock.",
-  "An Xbox One controller's triggers buzz with its handles.": "Les gâchettes d'une manette Xbox One vibrent avec ses poignées."
+  "An Xbox One controller's triggers buzz with its handles.": "Les gâchettes d'une manette Xbox One vibrent avec ses poignées.",
+  "horizon.options.gyro": "Visée gyroscopique",
+  "horizon.options.gyro.using": "En utilisant un objet",
+  "horizon.options.gyro.always": "Toujours",
+  "horizon.options.gyro_sensitivity": "Sensibilité du gyroscope",
+  "horizon.options.gyro_invert_x": "Inverser l'axe X du gyroscope",
+  "horizon.options.gyro_invert_y": "Inverser l'axe Y du gyroscope",
+  "Gyro Aim": "Visée gyroscopique",
+  "Turning the controller doesn't turn the view.": "Tourner la manette ne fait pas tourner la vue.",
+  "Turning a DualSense turns the view while you draw a bow, raise a spyglass or use another item.": "Tourner une DualSense fait tourner la vue pendant que vous bandez un arc, levez une longue-vue ou utilisez un autre objet.",
+  "Turning a DualSense turns the view whenever you play, along with the right stick.": "Tourner une DualSense fait tourner la vue dès que vous jouez, en plus du stick droit.",
+  "Turn the view by turning a DualSense, over USB or Bluetooth.": "Faites tourner la vue en tournant une DualSense, en USB ou en Bluetooth.",
+  "How far the view turns when the controller turns. By default, exactly as far.": "De combien la vue tourne quand la manette tourne. Par défaut, exactement autant.",
+  "Turning the controller turns the view the other way, left and right.": "Tourner la manette fait tourner la vue dans l'autre sens, à gauche et à droite.",
+  "Turning the controller turns the view the other way, up and down.": "Tourner la manette fait tourner la vue dans l'autre sens, en haut et en bas."
 }

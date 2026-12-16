@@ -323,6 +323,9 @@ mod hardware {
     impl Game<'_> {
         pub(super) fn pad_output_off(&mut self) {}
         pub(super) fn pad_output_frame(&mut self) {}
+        pub(super) fn pad_gyro_turned(&self) -> [f32; 3] {
+            [0.0; 3]
+        }
         pub(in crate::game) fn pad_close_output(&mut self) {}
         pub(super) fn pad_vibrate(&mut self, _: Rumble, _: Pulse) {}
         pub(super) fn pad_devices_status(&self) -> Value {
@@ -1023,8 +1026,10 @@ impl Game<'_> {
         }
     }
 
-    /// The right stick turns the view, once per frame (`Entity.turn`).
+    /// The right stick turns the view, once per frame (`Entity.turn`), and so does turning a
+    /// DualSense while gyro aim applies (docs/controllers.md "Gyro aim").
     pub(super) fn pad_look(&mut self, seconds: f32) {
+        let turned = self.pad_gyro_turned();
         let settings = &self.settings.controller;
         if !settings.enabled
             || self.pad_in_menu()
@@ -1062,6 +1067,17 @@ impl Game<'_> {
                 (yaw.clamp(-180.0, 180.0), pitch.clamp(-180.0, 180.0))
             }
             _ => gamepad::look_delta(axes, settings, seconds, scoping),
+        };
+        // The gyro adds to the stick: the stick for the wide turn, the hands for the aim.
+        let turn = if settings.gyro.applies(self.using.is_some()) {
+            let (yaw, pitch) =
+                horizon_client::gyro::look_delta(turned, settings, seconds, scoping);
+            (
+                (turn.0 + yaw).clamp(-180.0, 180.0),
+                (turn.1 + pitch).clamp(-180.0, 180.0),
+            )
+        } else {
+            turn
         };
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
