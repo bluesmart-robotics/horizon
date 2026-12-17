@@ -136,7 +136,6 @@ fn run(
     }
 }
 
-#[cfg_attr(not(feature = "capture"), allow(dead_code))]
 /// The size a `width` x `height` picture is shown at: itself, or scaled down to fit
 /// `MAX_WIDTH` x `MAX_HEIGHT` with its shape kept.
 pub fn fit(width: u32, height: u32) -> (u32, u32) {
@@ -153,7 +152,6 @@ pub fn fit(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// The titles of the visible windows, biggest first (`/monoview windows`).
-#[cfg(feature = "capture")]
 pub fn window_titles() -> Vec<String> {
     let Ok(windows) = xcap::Window::all() else {
         return Vec::new();
@@ -171,23 +169,11 @@ pub fn window_titles() -> Vec<String> {
     found.into_iter().map(|(_, title)| title).collect()
 }
 
-#[cfg(not(feature = "capture"))]
-pub fn window_titles() -> Vec<String> {
-    Vec::new()
-}
-
 /// How many monitors there are.
-#[cfg(feature = "capture")]
 pub fn monitor_count() -> usize {
     xcap::Monitor::all().map(|m| m.len()).unwrap_or(0)
 }
 
-#[cfg(not(feature = "capture"))]
-pub fn monitor_count() -> usize {
-    0
-}
-
-#[cfg(feature = "capture")]
 fn grab(source: &Source) -> Option<Frame> {
     use xcap::image::{RgbaImage, imageops};
     let image: RgbaImage = match source {
@@ -227,11 +213,6 @@ fn grab(source: &Source) -> Option<Frame> {
         height: h,
         rgba: image.into_raw(),
     })
-}
-
-#[cfg(not(feature = "capture"))]
-fn grab(_: &Source) -> Option<Frame> {
-    None
 }
 
 #[cfg(test)]
