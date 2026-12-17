@@ -8,13 +8,13 @@ travail et décisions. On le met à jour à chaque décision (voir § 11).
 
 | | |
 | --- | --- |
-| Statut | Phase 3 terminée (voir [PHASE3-RESULTATS.md](PHASE3-RESULTATS.md)) ; Phase 4 (caméras) à lancer |
+| Statut | Phase 4 terminée (voir [PHASE4-RESULTATS.md](PHASE4-RESULTATS.md)) ; Phase 5 (scène de parking) à lancer |
 | Dépôt rsim-core | `C:\Users\LENOVO\dev\rsim` (dépôt git local, à publier sous `bluesmart-robotics/rsim`) |
 | Machine cible | portable Intel i5-8350U, Intel UHD 620 intégrée, 7,8 Go de RAM : RSim doit y tourner durablement, caméras comprises |
 | Fork Horizon | https://github.com/bluesmart-robotics/horizon (clone : `C:\Users\LENOVO\dev\horizon`) |
 | Simulateur d'origine | `C:\Users\LENOVO\Downloads\3_Simulateur\3_Simulateur\` (`parking_v2.zip`, `PythonClient.zip`) |
 | Chaîne Rust | rustc / cargo 1.100.1 (le dépôt exige ≥ 1.95, édition 2024), MSVC VS 2022 Community |
-| Dernière mise à jour | 2026-12-16 (fin de Phase 3) |
+| Dernière mise à jour | 2026-12-17 (fin de Phase 4) |
 
 ---
 
@@ -272,7 +272,7 @@ Points d'attention :
   Lidar : balayage calculé à l'appel (points balayés depuis l'appel précédent, au plus un tour).
   Coût mesuré : 0,4 % d'un cœur avec un lidar de 100 000 points/s.
 
-### 7.2 Caméras rendues par Horizon
+### 7.2 Caméras rendues par rsim-core (D-14 ; plan initial : rendu par Horizon)
 
 | Besoin | Approche |
 | --- | --- |
@@ -282,8 +282,10 @@ Points d'attention :
 | OpticalFlow (8), caméra du dessous | le plus délicat : vecteurs de mouvement du moteur s'il en a, sinon calcul depuis profondeur + déplacement de la caméra (exact pour un monde statique) |
 | Segmentation (si besoin) | une couleur par type de bloc : quasi gratuit en voxel |
 
-- Placement des caméras : positions et orientations relatives au drone reprises d'AirSim pour
-  `front_center` et `bottom_center` (à relever dans la doc ou le code AirSim).
+- **Réalisé (Phase 4)** : rendu par lancer de rayons dans rsim-core, contre les formes exactes des blocs,
+  textures du jeu et des mods ; profondeur exacte, flux optique depuis profondeur + mouvement de la caméra,
+  segmentation par type de bloc. Horizon garde l'affichage en direct (Phase 3).
+- Placement des caméras : poses relevées sur `parking_v2` (Phase 0), ramenées dans le repère du drone.
 - Synchronisation : une requête `simGetImages` doit rendre l'image **à la pose courante de
   simulation**, pas à la dernière frame affichée.
 - Respecter `docs/hdr-passes.md` du dépôt pour toute passe qui lit l'image du monde.
@@ -345,13 +347,15 @@ Détails et mesures : [PHASE1-RESULTATS.md](PHASE1-RESULTATS.md).
 **Acceptation** : atteinte, 4 drones à 19–20 images/s (une par tick), vérifiés par captures en vol.
 Détails : [PHASE3-RESULTATS.md](PHASE3-RESULTATS.md).
 
-### Phase 4 — Caméras
+### Phase 4 — Caméras (terminée le 2026-12-17)
 
-- [ ] Rendu hors écran multi-caméras, Scene puis DepthPerspective, puis OpticalFlow.
-- [ ] `simGetImages` complet aux formats attendus (PNG compressé, `float` non compressé).
+- [x] Rendu multi-caméras (rsim-core, D-14) : les 10 types d'image, dont Scene, DepthPerspective, DepthPlanar,
+      Segmentation et OpticalFlow ; caméras par défaut, `Cameras`, `CameraDefaults`, `ExternalCameras`.
+- [x] `simGetImages` / `simGetImage` aux formats attendus (PNG, octets BGR, `float`) ; `simGetCameraInfo`,
+      `simSetCameraPose`, `simSetCameraFov`, segmentation par nom.
 
-**Acceptation** : les scripts de capture d'images tournent sans modification ; profondeur vérifiée
-sur une scène de géométrie connue.
+**Acceptation** : atteinte. Les 9 exemples AirSim passent (dont `hello_drone` et `multi_agent_drone`) ;
+profondeur exacte pixel par pixel sur la scène de boîtes. Détails : [PHASE4-RESULTATS.md](PHASE4-RESULTATS.md).
 
 ### Phase 5 — Scène de parking
 
@@ -401,7 +405,7 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | --- | --- | --- | --- |
 | R-01 | ~~Les mods ne peuvent pas ouvrir de socket~~ | levé | un mod natif (Rust, hors bac à sable) le peut ; contrepartie : API expérimentale, révision épinglée |
 | R-02 | 20 ticks/s du jeu vs physique rapide | affichage saccadé, images désynchronisées | physique dans rsim-core ; interpolation ; rendu à la demande |
-| R-03 | OpticalFlow (caméra 3) difficile à produire | fonctionnalité caméra 3 | profondeur + mouvement caméra ; à valider tôt en Phase 4 |
+| R-03 | ~~OpticalFlow (caméra 3) difficile à produire~~ | levé | calculé depuis profondeur + mouvement de la caméra (Phase 4) ; objets mobiles non vus par le flux |
 | R-04 | Monde en cubes de 1 m | perception peu représentative du réel | acceptable pour la logique de vol ; à ne pas utiliser pour valider de la perception réelle |
 | R-05 | Divergence avec l'amont Horizon | coût de maintenance | fork minimal, synchro régulière |
 | R-06 | Code amont largement écrit par des agents, pas toujours relu | fiabilité | tests propres sur nos chemins critiques |
@@ -415,6 +419,8 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | R-15 | Le monde est lu une fois au démarrage, depuis une copie de la sauvegarde | blocs modifiés en jeu non vus | pont avec Horizon en Phase 3 |
 | R-16 | La socket de contrôle n'exécute qu'une commande par tick ; Horizon tombe à 10 images/s après une minute d'inactivité (`inactivityFpsLimit`) | cadence d'affichage | une commande groupée par tick + datapack ; réglage `minimized` dans le dossier de jeu de test |
 | R-17 | La Nightly installée (2026-11-19) n'a pas `camera pose` | captures sans déplacer le joueur | mettre à jour Horizon avant la Phase 4, ou rendu par mod natif |
+| R-18 | Coût du rendu sur le portable : ~0,4 s par image 848 × 480 (mesure gênée par une autre compilation) | cadence des scripts d'images | un rendu par caméra et par appel ; baisser la résolution ; paralléliser les drones si besoin |
+| R-19 | Écarts de format : palette de segmentation propre à RSim, flux en pixels/s, ciel à 10 000 m, rendu Minecraft (pas Unreal) | scripts qui dépendent des couleurs de segmentation d'AirSim | `simSetSegmentationObjectID` ; documenté dans PHASE4-RESULTATS § 5 |
 | R-13 | Comportements supposés, non vérifiés sur AirSim : montée et vitesse du décollage (3 m, 0,5 m/s), vitesse d'atterrissage (0,5 m/s), fin de `moveByVelocity` (vol stationnaire), `goHome` (retour à l'altitude courante), repère de `simGetVehiclePose`, textes d'erreur hors capteurs | fidélité | vérifier sur une machine où `parking_v2` tourne |
 
 ---
@@ -435,6 +441,7 @@ Reprises de `AGENTS.md` du dépôt Horizon (valables pour le fork) et propres au
 | D-10 | 2026-12-16 | Monde lu par un lecteur Anvil autonome dans rsim-core (pas de dépendance aux crates d'Horizon) ; choix via `RSim.World` ou `--world` | acté |
 | D-12 | 2026-12-16 | Forme de chaque état de bloc = son modèle 3D (`blockstates` + `models`), lu dans le jar du jeu, les `.hmod` de l'instance et les sources `--assets` ; éléments inclinés et faces planes vus par les rayons seulement | acté |
 | D-13 | 2026-12-16 | Affichage par socket de contrôle + datapack `rsim` (block_display interpolés), pas de mod natif en Phase 3 ; mod natif réservé aux caméras (Phase 4) | acté |
+| D-14 | 2026-12-17 | Caméras rendues par rsim-core (lancer de rayons dans le monde voxel, textures du jeu), pas par Horizon : profondeur exacte, sans jeu ni GPU, déterministe | acté |
 | D-11 | 2026-12-16 | Nom de l'outil : « RSim » (repris d'une dictée de « AirSim ») ; à confirmer ou remplacer | proposé |
 
 ---
