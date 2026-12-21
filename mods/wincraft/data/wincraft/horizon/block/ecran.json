@@ -1,0 +1,9 @@
+{
+  "template": "minecraft:black_concrete",
+  "properties": { "hardness": 1.0, "sounds": "minecraft:glass" },
+  "state_properties": {
+    "facing": { "type": "enum", "values": ["north", "south", "east", "west", "up", "down"] },
+    "top": { "type": "enum", "values": ["north", "south", "east", "west"] }
+  },
+  "item": true
+}

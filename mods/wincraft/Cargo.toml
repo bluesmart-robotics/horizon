@@ -1,0 +1,20 @@
+[package]
+name = "mod-wincraft"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# The pinned SDK's API crate, fetched into .horizon/sdk/ by any `cargo horizon-mod` command.
+# Other registry dependencies are pinned with `horizon-launcher native-lock .` before building.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+# `wgc`: Windows Graphics Capture, which also sees GPU-drawn windows (MATLAB figures, browsers).
+xcap = { version = "=0.10.1", features = ["wgc"] }
+
+# Sending clicks, wheel and keys to the shown window (Win32 messages, no focus taken).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
