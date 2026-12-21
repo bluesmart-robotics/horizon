@@ -1,0 +1,7 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "building",
+  "pattern": ["GGG", "GRG", "GGG"],
+  "key": { "G": "minecraft:glass_pane", "R": "minecraft:redstone" },
+  "result": { "id": "wincraft:ecran", "count": 8 }
+}

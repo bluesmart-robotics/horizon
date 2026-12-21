@@ -1,10 +1,10 @@
 id = "wincraft"
 name = "WinCraft"
 version = "0.1.0"
-description = "Tes fenêtres Windows (MATLAB, navigateur, Discord...) en direct dans le monde, et pilotables : clic, molette et clavier depuis le jeu."
+description = "Des blocs écran qui affichent tes fenêtres Windows (MATLAB, navigateur, Discord...) en direct dans le monde, pilotables : clic, molette et clavier depuis le jeu."
 authors = ["Blue Smart Robotics"]
 api = "0.2"
-side = "client"
+side = "both"
 capabilities = ["registries"]
 
 [native]

@@ -1,37 +1,48 @@
-//! WinCraft for Horizon: windows of this computer (MATLAB, a browser, Discord...) live on screens
-//! hanging in the world, and driven from the game.
+//! WinCraft for Horizon: windows of this computer (MATLAB, a browser, Discord...) live on screen
+//! blocks in the world, and are driven from the game.
 //!
-//! - `/wincraft place 1 4 MATLAB` hangs screen 1, 4 blocks wide, on the block face under the
-//!   crosshair, showing the window whose title contains "MATLAB".
+//! - Place `wincraft:ecran` blocks: blocks side by side that face the same way make one screen.
+//!   Breaking a block shrinks the screen, or takes it away.
+//! - Right click a screen that shows nothing (or Shift + right click any screen) opens a menu of
+//!   the visible windows and monitors to show on it.
 //! - Aim at a screen: left and right click, the wheel and hovering go to the window under the
-//!   crosshair, where they land on the picture.
+//!   crosshair, where they land on the picture. Hold Shift to use the block as a block (break it,
+//!   place against it).
 //! - Middle click on a screen takes control of it: the mouse moves a pointer over the window
 //!   (the player stays still), its buttons and wheel click there, and the keyboard types into
 //!   it. Escape gives the mouse and keyboard back to the game.
 //!
 //! The input goes to the window as messages, so the game keeps the focus (Windows only).
-//! Each of the four slots is a render pipeline of its own whose buffer holds the slot's latest
-//! picture and pointer; `screen.wgsl` draws them.
+//! The four nearest screens that show something each get a slot: a render pipeline of its own
+//! whose buffer holds the slot's latest picture and pointer; `screen.wgsl` draws them.
 
+mod block;
 mod capture;
 mod input;
+mod menu;
 mod screens;
+mod walls;
 
+use block::{BLOCK_ID, with_seen};
 use capture::{Area, BUFFER_BYTES, Feed, Source};
 use input::Button;
+use menu::{Choice, Menu};
 use mod_api::{
-    ClientHost, ClientResourcesReloadedEvent, ClientSetupEvent, ClientTickPostEvent, Command,
-    CommandEvent, ConfigFileError, ConfigPath, CrosshairTarget, Flow, Hooks, Identifier,
-    KeyMappingPreEvent, MouseScrollingEvent, PipelineBlend, PipelineQuad,
-    RegisterClientCommandsEvent, RegisterRenderPipelinesEvent, RegistrationContext,
-    RenderPipeline, RenderPipelineRef, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
-    ScreenKeyReleasedPreEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenMouseButtonReleasedPreEvent, ScreenMouseScrolledPreEvent,
-    ScreenTransparentBackgroundEvent, SubmitCustomGeometryEvent, Text, WorldDepth,
+    ClientBlockChangedEvent, ClientHost, ClientResourcesReloadedEvent, ClientSetupEvent,
+    ClientTickPostEvent, Command, CommandEvent, ConfigFileError, ConfigPath, CrosshairTarget,
+    Flow, Hooks, Identifier, KeyMappingPreEvent, MouseScrollingEvent, PipelineBlend,
+    PipelineQuad, RegisterClientCommandsEvent, RegisterRenderPipelinesEvent, Registrar,
+    RegistrationContext, RenderPipeline, RenderPipelineRef, ScreenCharTypedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenKeyReleasedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, ScreenTransparentBackgroundEvent, SubmitCustomGeometryEvent, Text,
+    WorldDepth,
 };
-use screens::{SLOTS, Screen};
+use screens::SLOTS;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use walls::{Place, Wall};
 
 /// This mod's id, as its own screen is opened with.
 const MOD_ID: &str = "wincraft";
@@ -42,7 +53,9 @@ const CONTROL: u32 = 2;
 
 #[derive(Default)]
 struct Slot {
-    screen: Option<Screen>,
+    /// The screen this slot shows, and what it shows on it.
+    wall: Option<Wall>,
+    source: Option<Source>,
     feed: Option<Feed>,
     pipeline: Option<RenderPipelineRef>,
     /// The feed generation last written into the buffer.
@@ -74,12 +87,19 @@ struct State {
     slots: [Slot; SLOTS],
     /// The save file of the world in play; `None` outside a world.
     file: Option<ConfigPath>,
+    /// The window chosen for each screen block of the world in play.
+    sources: HashMap<Place, Source>,
+    /// The screens the screen blocks make, and which one each block belongs to.
+    walls: Vec<Wall>,
+    wall_of: HashMap<Place, usize>,
     /// The screen spot under the crosshair, as last seen.
     aim: Option<Spot>,
     /// The window buttons held down by the player, and the screen they went to.
     held: [bool; 3],
     held_slot: Option<usize>,
     control: Option<Control>,
+    /// The menu choosing what a screen shows, while it is open.
+    menu: Option<Menu>,
     /// The window that gets typed keys: the last one clicked.
     keyboard: Option<u32>,
     /// Desktop pixels the pointer moves per unit of mouse motion.
@@ -91,10 +111,14 @@ impl Default for State {
         Self {
             slots: Default::default(),
             file: None,
+            sources: HashMap::new(),
+            walls: Vec::new(),
+            wall_of: HashMap::new(),
             aim: None,
             held: [false; 3],
             held_slot: None,
             control: None,
+            menu: None,
             keyboard: None,
             sensitivity: 1.0,
         }
@@ -103,6 +127,9 @@ impl Default for State {
 
 #[derive(Default)]
 struct WinCraft(Mutex<State>);
+
+/// Whether a slot may take a screen and its source, in one pass of `State::assign_slots`.
+type Fits = dyn Fn(&Slot, &Wall, &Source) -> bool;
 
 fn pipeline_id(slot: usize) -> Identifier {
     Identifier::parse(&format!("wincraft:screen_{slot}")).expect("a valid id")
@@ -124,77 +151,150 @@ fn world_file(host: &dyn ClientHost) -> Option<ConfigPath> {
         (None, Some(address)) => format!("servers/{}", escape(&address)),
         (None, None) => return None,
     };
-    ConfigPath::new(&format!("{key}.txt")).ok()
+    ConfigPath::new(&format!("{key}.blocs.txt")).ok()
 }
 
 fn say(host: &mut dyn ClientHost, line: impl Into<String>) {
     let _ = host.chat_line(Text::literal(format!("[WinCraft] {}", line.into())));
 }
 
+/// Whether the player holds Shift: then a screen block acts as a block.
+fn sneaking(host: &dyn ClientHost) -> bool {
+    host.local_player()
+        .and_then(|player| player.entity().is_shift_key_down(host))
+        .unwrap_or(false)
+}
+
 const HELP: &[&str] = &[
-    "/wincraft windows : les fenêtres ouvertes que tu peux afficher",
-    "/wincraft place <1-4> <largeur> <titre|monitor N> : écran sur la face visée",
-    "/wincraft source <1-4> <titre|monitor N>  ·  /wincraft size <1-4> <largeur>",
-    "/wincraft remove <1-4>  ·  /wincraft list  ·  /wincraft fps <1-60>  ·  /wincraft sensitivity <x>",
-    "Vise un écran : clic gauche/droit et molette vont à la fenêtre.",
+    "Pose des blocs « Écran WinCraft » côte à côte : ils forment un seul écran.",
+    "Clic droit sur un écran vide (ou Maj + clic droit) : choisir la fenêtre affichée.",
+    "Vise un écran : clic gauche/droit et molette vont à la fenêtre. Maj : agir sur le bloc (casser, poser).",
     "Clic molette sur un écran : prendre le contrôle (souris + clavier). Échap pour rendre la main.",
+    "/wincraft windows  ·  /wincraft list  ·  /wincraft source <titre|monitor N>  ·  /wincraft clear",
+    "/wincraft fps <1-60>  ·  /wincraft sensitivity <x>",
 ];
 
 impl State {
-    fn set_screen(&mut self, slot: usize, screen: Option<Screen>) {
+    /// Shows `shown` (a screen and its source) in `slot`, keeping the feed when the source stays.
+    fn set_slot(&mut self, slot: usize, shown: Option<(Wall, Source)>) {
         let entry = &mut self.slots[slot];
-        let same_source = match (&entry.feed, &screen) {
-            (Some(feed), Some(screen)) => feed.source() == &screen.source,
-            _ => false,
-        };
-        if !same_source {
-            entry.feed = screen.as_ref().map(|s| Feed::start(s.source.clone()));
+        let source = shown.as_ref().map(|(_, s)| s.clone());
+        if entry.source != source {
+            entry.feed = source.clone().map(Feed::start);
             entry.uploaded = 0;
             entry.aspect = None;
             entry.area = None;
             entry.size = (0, 0);
+            entry.source = source;
         }
-        entry.screen = screen;
-        if screen_gone(entry) && self.control.as_ref().is_some_and(|c| c.slot == slot) {
-            self.control = None;
+        entry.wall = shown.map(|(w, _)| w);
+        if entry.wall.is_none() {
+            if self.control.as_ref().is_some_and(|c| c.slot == slot) {
+                self.release_all();
+                self.control = None;
+            }
+            if self.aim.is_some_and(|a| a.slot == slot) {
+                self.aim = None;
+            }
         }
     }
 
     fn save(&self, host: &dyn ClientHost) {
         let Some(file) = &self.file else { return };
-        let screens: [Option<Screen>; SLOTS] =
-            std::array::from_fn(|i| self.slots[i].screen.clone());
         if let Err(error) = host
             .data_files()
-            .write(file, screens::save(&screens).as_bytes())
+            .write(file, walls::save_sources(&self.sources).as_bytes())
         {
             eprintln!("wincraft: could not save the screens: {error}");
         }
     }
 
-    /// Follow the world in play: load its screens when it changes, stop every feed on leaving.
+    /// Follow the world in play: load its choices when it changes, stop every feed on leaving.
     fn follow_world(&mut self, host: &dyn ClientHost) {
         let file = world_file(host);
         if file == self.file {
             return;
         }
-        let loaded = match &file {
+        self.sources = match &file {
             Some(path) => match host.data_files().read(path) {
-                Ok(bytes) => screens::load(&String::from_utf8_lossy(&bytes)),
-                Err(ConfigFileError::NotFound) => Default::default(),
+                Ok(bytes) => walls::load_sources(&String::from_utf8_lossy(&bytes)),
+                Err(ConfigFileError::NotFound) => HashMap::new(),
                 Err(error) => {
                     eprintln!("wincraft: could not read the screens: {error}");
-                    Default::default()
+                    HashMap::new()
                 }
             },
-            None => Default::default(),
+            None => HashMap::new(),
         };
         self.file = file;
-        for (slot, screen) in loaded.into_iter().enumerate() {
-            self.set_screen(slot, screen);
+        with_seen(|seen| seen.clear());
+        self.walls.clear();
+        self.wall_of.clear();
+        for slot in 0..SLOTS {
+            self.set_slot(slot, None);
         }
         self.aim = None;
         self.control = None;
+        self.menu = None;
+    }
+
+    /// Works the screens out again when screen blocks came or went.
+    fn refresh_walls(&mut self) {
+        let facings = with_seen(|seen| {
+            std::mem::take(&mut seen.changed).then(|| seen.facings())
+        });
+        let Some(facings) = facings else { return };
+        self.walls = walls::walls(&facings);
+        self.wall_of = self
+            .walls
+            .iter()
+            .enumerate()
+            .flat_map(|(i, w)| w.blocks.iter().map(move |p| ((w.dimension.clone(), *p), i)))
+            .collect();
+    }
+
+    /// Gives the slots to the nearest screens of this dimension that show something, keeping a
+    /// slot (and its feed) on the screen it already shows where it can.
+    fn assign_slots(&mut self, host: &dyn ClientHost) {
+        let dimension = host.dimension().to_owned();
+        let eye = host.camera().map_or([0.0; 3], |c| c.position);
+        let distance = |w: &Wall| (0..3).map(|i| (w.center[i] - eye[i]).powi(2)).sum::<f64>();
+        let mut wanted: Vec<(Wall, Source)> = self
+            .walls
+            .iter()
+            .filter(|w| w.dimension == dimension)
+            .filter_map(|w| Some((w.clone(), w.source(&self.sources)?)))
+            .collect();
+        wanted.sort_by(|a, b| distance(&a.0).total_cmp(&distance(&b.0)));
+        wanted.truncate(SLOTS);
+        let mut plan: [Option<(Wall, Source)>; SLOTS] = Default::default();
+        // The same screen with the same source, then the same source, then any free slot.
+        let passes: [&Fits; 3] = [
+            &|slot, wall, source| slot.source.as_ref() == Some(source) && slot.wall.as_ref().map(|w| &w.blocks) == Some(&wall.blocks),
+            &|slot, _, source| slot.source.as_ref() == Some(source),
+            &|_, _, _| true,
+        ];
+        for pass in passes {
+            wanted.retain(|(wall, source)| {
+                let free = (0..SLOTS).find(|&i| plan[i].is_none() && pass(&self.slots[i], wall, source));
+                match free {
+                    Some(i) => {
+                        plan[i] = Some((wall.clone(), source.clone()));
+                        false
+                    }
+                    None => true,
+                }
+            });
+        }
+        for (slot, shown) in plan.into_iter().enumerate() {
+            let same = match (&shown, &self.slots[slot]) {
+                (Some((w, s)), entry) => entry.source.as_ref() == Some(s) && entry.wall.as_ref() == Some(w),
+                (None, entry) => entry.wall.is_none() && entry.source.is_none(),
+            };
+            if !same {
+                self.set_slot(slot, shown);
+            }
+        }
     }
 
     fn resolve_pipelines(&mut self, host: &dyn ClientHost) {
@@ -207,7 +307,7 @@ impl State {
         }
     }
 
-    /// The screen spot under the crosshair: the nearest screen of this dimension the sight line
+    /// The screen spot under the crosshair: the nearest picture of this dimension the sight line
     /// meets within reach, unless the block under the crosshair is nearer.
     fn find_aim(&self, host: &dyn ClientHost) -> Option<Spot> {
         let camera = host.camera()?;
@@ -219,11 +319,12 @@ impl State {
             .iter()
             .enumerate()
             .filter_map(|(slot, entry)| {
-                let screen = entry.screen.as_ref()?;
-                if screen.dimension != dimension {
+                let wall = entry.wall.as_ref()?;
+                if wall.dimension != dimension {
                     return None;
                 }
-                let (distance, uv) = screen.hit(eye, dir, entry.aspect?, REACH)?;
+                let aspect = entry.aspect?;
+                let (distance, uv) = wall.screen(aspect).hit(eye, dir, aspect, REACH)?;
                 Some((distance, Spot { slot, uv }))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -234,6 +335,73 @@ impl State {
             }
         }
         Some(spot)
+    }
+
+    /// The screen whose block is under the crosshair, and whether the crosshair is on its front.
+    fn targeted_wall(&self, host: &dyn ClientHost) -> Option<(usize, bool)> {
+        let Some(CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() else {
+            return None;
+        };
+        let place = (host.dimension().to_owned(), [pos.x, pos.y, pos.z]);
+        let wall = *self.wall_of.get(&place)?;
+        Some((wall, hit.face == self.walls[wall].facing.normal))
+    }
+
+    /// Opens the menu choosing what screen `wall` shows.
+    fn open_menu(&mut self, host: &mut dyn ClientHost, wall: usize) -> bool {
+        if !host.mod_screen_open(MOD_ID) {
+            return false;
+        }
+        self.release_all();
+        self.control = None;
+        self.keyboard = None;
+        let w = &self.walls[wall];
+        let blocks = w.blocks.iter().map(|p| (w.dimension.clone(), *p)).collect();
+        let current = w.source(&self.sources);
+        self.menu = Some(Menu::new(
+            blocks,
+            capture::window_titles(),
+            capture::monitor_count(),
+            current,
+        ));
+        true
+    }
+
+    /// Sets (or clears) what the screen made of `blocks` shows.
+    fn set_source(&mut self, host: &dyn ClientHost, blocks: &[Place], source: Option<Source>) {
+        for place in blocks {
+            match &source {
+                Some(source) => {
+                    self.sources.insert(place.clone(), source.clone());
+                }
+                None => {
+                    self.sources.remove(place);
+                }
+            }
+        }
+        self.save(host);
+    }
+
+    /// Acts on the menu's choice; false keeps the menu open (nothing typed yet).
+    fn choose(&mut self, host: &mut dyn ClientHost, choice: Choice) -> bool {
+        let Some(menu) = self.menu.as_ref() else { return true };
+        let blocks = menu.blocks.clone();
+        let source = match choice {
+            Choice::Show(source) => Some(source),
+            Choice::Typed => match menu.typed().and_then(|t| Source::parse(&t)) {
+                Some(source) => Some(source),
+                None => return false,
+            },
+            Choice::Clear => None,
+            Choice::Close => return true,
+        };
+        let text = source.as_ref().map(Source::text);
+        self.set_source(host, &blocks, source);
+        match text {
+            Some(text) => say(host, format!("l'écran affiche : {text}")),
+            None => say(host, "l'écran n'affiche plus rien"),
+        }
+        true
     }
 
     fn area(&self, slot: usize) -> Option<Area> {
@@ -322,27 +490,6 @@ impl State {
     }
 }
 
-fn screen_gone(slot: &Slot) -> bool {
-    slot.screen.is_none()
-}
-
-/// Parse a slot number typed by the player (1 to 4) into an index.
-fn slot_index(word: Option<&str>) -> Result<usize, String> {
-    let word = word.ok_or("il manque le numéro d'écran (1 à 4)")?;
-    match word.parse::<usize>() {
-        Ok(n @ 1..=SLOTS) => Ok(n - 1),
-        _ => Err(format!("« {word} » : le numéro d'écran va de 1 à {SLOTS}")),
-    }
-}
-
-fn width(word: Option<&str>) -> Result<f64, String> {
-    let word = word.ok_or("il manque la largeur, en blocs")?;
-    match word.replace(',', ".").parse::<f64>() {
-        Ok(w) if w.is_finite() && (0.25..=64.0).contains(&w) => Ok(w),
-        _ => Err(format!("« {word} » : la largeur va de 0.25 à 64 blocs")),
-    }
-}
-
 /// The rest of the line after `skip` words, as a source.
 fn rest_source(line: &str, skip: usize) -> Result<Source, String> {
     let rest = line.split_whitespace().skip(skip).collect::<Vec<_>>().join(" ");
@@ -367,66 +514,44 @@ impl WinCraft {
                 }
                 say(host, format!("écrans : monitor 1 à monitor {}", capture::monitor_count()));
             }
-            "place" => {
-                let slot = slot_index(words.get(2).copied())?;
-                let width = width(words.get(3).copied())?;
-                let source = rest_source(line, 4)?;
-                let Some(CrosshairTarget::Block { pos, hit, .. }) = host.crosshair_target() else {
-                    return Err("vise la face d'un bloc pour y accrocher l'écran".into());
-                };
-                let yaw = host.camera().map_or(0.0, |camera| camera.yaw);
-                let screen = Screen::on_face(
-                    host.dimension(),
-                    [pos.x, pos.y, pos.z],
-                    hit.face,
-                    yaw,
-                    width,
-                    source.clone(),
-                );
-                state.set_screen(slot, Some(screen));
-                state.save(host);
-                say(host, format!("écran {} : {}", slot + 1, source.text()));
-            }
-            "source" => {
-                let slot = slot_index(words.get(2).copied())?;
-                let source = rest_source(line, 3)?;
-                let mut screen = state.slots[slot]
-                    .screen
-                    .clone()
-                    .ok_or(format!("l'écran {} n'est pas placé", slot + 1))?;
-                screen.source = source.clone();
-                state.set_screen(slot, Some(screen));
-                state.save(host);
-                say(host, format!("écran {} : {}", slot + 1, source.text()));
-            }
-            "size" => {
-                let slot = slot_index(words.get(2).copied())?;
-                let width = width(words.get(3).copied())?;
-                let mut screen = state.slots[slot]
-                    .screen
-                    .clone()
-                    .ok_or(format!("l'écran {} n'est pas placé", slot + 1))?;
-                screen.width = width;
-                state.set_screen(slot, Some(screen));
-                state.save(host);
-            }
-            "remove" => {
-                let slot = slot_index(words.get(2).copied())?;
-                state.set_screen(slot, None);
-                state.save(host);
-                say(host, format!("écran {} retiré", slot + 1));
+            word @ ("source" | "clear") => {
+                let source = if word == "source" { Some(rest_source(line, 2)?) } else { None };
+                let (wall, _) = state
+                    .targeted_wall(host)
+                    .ok_or("vise un bloc d'écran WinCraft")?;
+                let w = &state.walls[wall];
+                let blocks: Vec<Place> = w.blocks.iter().map(|p| (w.dimension.clone(), *p)).collect();
+                let text = source.as_ref().map(Source::text);
+                state.set_source(host, &blocks, source);
+                match text {
+                    Some(text) => say(host, format!("l'écran affiche : {text}")),
+                    None => say(host, "l'écran n'affiche plus rien"),
+                }
             }
             "list" => {
-                for (i, slot) in state.slots.iter().enumerate() {
-                    let text = match &slot.screen {
-                        Some(s) => {
-                            let [x, y, z] = s.center.map(|v| v.floor() as i64);
-                            let live = if slot.aspect.is_some() { "en direct" } else { "pas de signal" };
-                            format!("{} — {} blocs à {x} {y} {z} ({live})", s.source.text(), s.width)
-                        }
-                        None => "libre".to_owned(),
-                    };
-                    say(host, format!("{} : {text}", i + 1));
+                let dimension = host.dimension().to_owned();
+                let lines: Vec<String> = state
+                    .walls
+                    .iter()
+                    .filter(|w| w.dimension == dimension)
+                    .map(|w| {
+                        let [x, y, z] = w.center.map(|v| v.floor() as i64);
+                        let shown = match w.source(&state.sources) {
+                            Some(source) => {
+                                let live = state.slots.iter().any(|s| s.wall.as_ref() == Some(w) && s.aspect.is_some());
+                                let live = if live { "en direct" } else { "pas de signal" };
+                                format!("{} ({live})", source.text())
+                            }
+                            None => "rien".to_owned(),
+                        };
+                        format!("• {}×{} à {x} {y} {z} : {shown}", w.columns, w.rows)
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    say(host, "aucun écran dans cette dimension (ou trop loin)");
+                }
+                for line in lines {
+                    say(host, line);
                 }
             }
             "fps" => {
@@ -456,14 +581,21 @@ impl WinCraft {
         Ok(())
     }
 
-    /// True when this mod's own screen (control mode) is the open screen.
-    fn controlling(host: &dyn ClientHost, screen_id: &str) -> bool {
+    /// True when this mod's own screen (the menu, or control mode) is the open screen.
+    fn own_screen(host: &dyn ClientHost, screen_id: &str) -> bool {
         screen_id == "mod" && host.mod_screen() == Some(MOD_ID)
     }
 }
 
 #[mod_api::horizon_mod]
 impl Hooks for WinCraft {
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        let kind = r.block_entity_type("ecran").blocks(&[BLOCK_ID]).build();
+        if let Err(error) = r.block_entity_part(&kind, block::Ecran) {
+            eprintln!("wincraft: the screen block's part was refused: {error:?}");
+        }
+    }
+
     fn register_render_pipelines(
         &self,
         _: &RegistrationContext,
@@ -516,23 +648,55 @@ impl Hooks for WinCraft {
         Flow::Cancel
     }
 
+    /// A screen block broken (or replaced) is gone at once, not a few ticks later.
+    fn client_block_changed(&self, _: &dyn ClientHost, event: &mut ClientBlockChangedEvent<'_>) {
+        let place = (event.dimension.to_owned(), [event.pos.x, event.pos.y, event.pos.z]);
+        let (old, new) = (event.old.block(), event.new.block());
+        with_seen(|seen| {
+            if seen.key.as_ref().is_some_and(|key| *key == old && *key != new) {
+                seen.forget(&place);
+            }
+        });
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
         let mut state = self.0.lock().unwrap();
         state.follow_world(host);
+        if !host.is_paused() {
+            with_seen(|seen| seen.level_ticked());
+        }
+        state.refresh_walls();
+        state.assign_slots(host);
+        if state.menu.is_some() {
+            if host.mod_screen() != Some(MOD_ID) {
+                // Escape closed it.
+                state.menu = None;
+            } else if let Some(choice) = state.menu.as_mut().and_then(|m| m.chosen.take()) {
+                if state.choose(host, choice) {
+                    state.menu = None;
+                    host.mod_screen_close(MOD_ID);
+                }
+            }
+            return;
+        }
         if state.control.is_some() {
-            if host.mod_screen() == Some(MOD_ID) {
+            let gone = state.control.as_ref().is_some_and(|c| state.slots[c.slot].wall.is_none());
+            if host.mod_screen() == Some(MOD_ID) && !gone {
                 // Keep the pointer grabbed (a focus loss frees it).
                 host.mod_screen_grab_pointer(MOD_ID, true);
             } else {
-                // The control screen closed (Escape): hand everything back.
+                // The control screen closed (Escape), or the screen went: hand everything back.
                 state.release_all();
                 state.control = None;
                 state.keyboard = None;
+                if gone {
+                    host.mod_screen_close(MOD_ID);
+                }
             }
             return;
         }
         // Hover: the window sees the pointer move under the crosshair.
-        let aim = state.find_aim(host);
+        let aim = if sneaking(host) { None } else { state.find_aim(host) };
         if aim != state.aim {
             if let Some(spot) = aim {
                 if let Some(area) = state.area(spot.slot) {
@@ -565,7 +729,29 @@ impl Hooks for WinCraft {
             }
             return Flow::Continue;
         }
+        let sneaking = sneaking(host);
+        // Right click on the front of a screen that shows nothing, or Shift + right click on
+        // any screen: the menu.
+        if button == Button::Right {
+            if let Some((wall, true)) = state.targeted_wall(host) {
+                let empty = state.walls[wall].source(&state.sources).is_none();
+                if (sneaking || empty) && state.open_menu(host, wall) {
+                    return Flow::Cancel;
+                }
+            }
+        }
+        // Shift: the block is a block (break it, place against it).
+        if sneaking {
+            return Flow::Continue;
+        }
         let Some(spot) = state.find_aim(host) else {
+            // The bands around a picture belong to the screen too: no breaking or placing there
+            // by mistake (Shift does it on purpose).
+            if let Some((wall, true)) = state.targeted_wall(host)
+                && state.walls[wall].source(&state.sources).is_some()
+            {
+                return Flow::Cancel;
+            }
             return Flow::Continue;
         };
         state.aim = Some(spot);
@@ -590,6 +776,9 @@ impl Hooks for WinCraft {
     }
 
     fn mouse_scrolling(&self, host: &mut dyn ClientHost, event: &mut MouseScrollingEvent) -> Flow {
+        if sneaking(host) {
+            return Flow::Continue;
+        }
         let state = self.0.lock().unwrap();
         let Some(spot) = state.find_aim(host) else {
             return Flow::Continue;
@@ -600,15 +789,33 @@ impl Hooks for WinCraft {
         Flow::Cancel
     }
 
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if !Self::own_screen(host, event.screen.id) {
+            return;
+        }
+        let mouse = event.screen.mouse;
+        // `try_lock`: never wait on a hook that opened this screen while holding the state.
+        if let Ok(mut state) = self.0.try_lock()
+            && let Some(menu) = state.menu.as_mut()
+        {
+            menu.draw(&mut *event.draw, host, mouse);
+        }
+    }
+
     fn screen_mouse_button_pressed_pre(
         &self,
         host: &dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
-        if !Self::controlling(host, event.screen.id) {
+        if !Self::own_screen(host, event.screen.id) {
             return Flow::Continue;
         }
         let mut state = self.0.lock().unwrap();
+        if let Some(menu) = state.menu.as_mut() {
+            let (at, button, modifiers) = (event.screen.mouse, event.button, event.modifiers);
+            menu.input(|w| w.mouse_pressed(host, at, button, modifiers));
+            return Flow::Cancel;
+        }
         if let (Some(control), Some(button)) = (&state.control, Button::from_glfw(event.button)) {
             let spot = Spot { slot: control.slot, uv: control.pointer };
             state.button(spot, button, true);
@@ -621,10 +828,15 @@ impl Hooks for WinCraft {
         host: &dyn ClientHost,
         event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
-        if !Self::controlling(host, event.screen.id) {
+        if !Self::own_screen(host, event.screen.id) {
             return Flow::Continue;
         }
         let mut state = self.0.lock().unwrap();
+        if let Some(menu) = state.menu.as_mut() {
+            let button = event.button;
+            menu.input(|w| w.mouse_released(button));
+            return Flow::Cancel;
+        }
         if let (Some(control), Some(button)) = (&state.control, Button::from_glfw(event.button)) {
             let spot = Spot { slot: control.slot, uv: control.pointer };
             if state.held[button.index()] {
@@ -634,12 +846,28 @@ impl Hooks for WinCraft {
         Flow::Cancel
     }
 
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        if !Self::own_screen(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        let mut state = self.0.lock().unwrap();
+        if let Some(menu) = state.menu.as_mut() {
+            let (at, button) = (event.screen.mouse, event.button);
+            menu.input(|w| w.mouse_dragged(host, at, button));
+        }
+        Flow::Cancel
+    }
+
     fn screen_mouse_scrolled_pre(
         &self,
         host: &dyn ClientHost,
         event: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
-        if !Self::controlling(host, event.screen.id) {
+        if !Self::own_screen(host, event.screen.id) {
             return Flow::Continue;
         }
         let state = self.0.lock().unwrap();
@@ -656,11 +884,20 @@ impl Hooks for WinCraft {
         host: &dyn ClientHost,
         event: &mut ScreenKeyPressedPreEvent<'_>,
     ) -> Flow {
-        // Escape closes the control screen as any screen: the game takes it.
-        if !Self::controlling(host, event.screen.id) || event.key == "key.keyboard.escape" {
+        // Escape closes the menu or the control screen as any screen: the game takes it.
+        if !Self::own_screen(host, event.screen.id) || event.key == "key.keyboard.escape" {
             return Flow::Continue;
         }
         let mut state = self.0.lock().unwrap();
+        if let Some(menu) = state.menu.as_mut() {
+            if matches!(event.key, "key.keyboard.enter" | "key.keyboard.keypad.enter") {
+                menu.submit();
+            } else {
+                let (key, modifiers) = (event.key, event.modifiers);
+                menu.input(|w| w.key_pressed(host, key, modifiers));
+            }
+            return Flow::Cancel;
+        }
         let Some(window) = state.keyboard_window() else {
             return Flow::Cancel;
         };
@@ -679,10 +916,13 @@ impl Hooks for WinCraft {
         host: &dyn ClientHost,
         event: &mut ScreenKeyReleasedPreEvent<'_>,
     ) -> Flow {
-        if !Self::controlling(host, event.screen.id) {
+        if !Self::own_screen(host, event.screen.id) {
             return Flow::Continue;
         }
         let state = self.0.lock().unwrap();
+        if state.menu.is_some() {
+            return Flow::Cancel;
+        }
         if let (Some(window), Some(vk)) = (state.keyboard, input::virtual_key(event.key)) {
             input::key(window, vk, false);
         }
@@ -694,10 +934,15 @@ impl Hooks for WinCraft {
         host: &dyn ClientHost,
         event: &mut ScreenCharTypedPreEvent<'_>,
     ) -> Flow {
-        if !Self::controlling(host, event.screen.id) {
+        if !Self::own_screen(host, event.screen.id) {
             return Flow::Continue;
         }
         let mut state = self.0.lock().unwrap();
+        if let Some(menu) = state.menu.as_mut() {
+            let c = event.c;
+            menu.input(|w| w.char_typed(host, c));
+            return Flow::Cancel;
+        }
         if let Some(window) = state.keyboard_window() {
             input::typed(window, event.c);
         }
@@ -710,7 +955,11 @@ impl Hooks for WinCraft {
         event: &mut ScreenTransparentBackgroundEvent<'_>,
     ) -> Flow {
         // No dark veil over the world while controlling a screen: the screen must stay readable.
-        if event.screen == "mod" && host.mod_screen() == Some(MOD_ID) {
+        // The menu keeps it, for its text.
+        if event.screen == "mod"
+            && host.mod_screen() == Some(MOD_ID)
+            && self.0.try_lock().map_or(true, |state| state.control.is_some())
+        {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -726,10 +975,10 @@ impl Hooks for WinCraft {
         }
         let pointers: [Option<[f64; 2]>; SLOTS] = std::array::from_fn(|i| state.pointer(i));
         for (index, slot) in state.slots.iter_mut().enumerate() {
-            let (Some(screen), Some(pipeline)) = (&slot.screen, slot.pipeline) else {
+            let (Some(wall), Some(pipeline)) = (&slot.wall, slot.pipeline) else {
                 continue;
             };
-            if screen.dimension != dimension {
+            if wall.dimension != dimension {
                 continue;
             }
             if let Some(feed) = &slot.feed {
@@ -761,7 +1010,9 @@ impl Hooks for WinCraft {
             if let Err(error) = event.draw.write_pipeline_buffer(pipeline, 0, 0, &header) {
                 eprintln!("wincraft: header not written: {error:?}");
             }
-            let corners = screen.corners(slot.aspect.unwrap_or(9.0 / 16.0));
+            // No picture yet: the "no signal" lines fill the whole rectangle.
+            let aspect = slot.aspect.unwrap_or(f64::from(wall.rows) / f64::from(wall.columns));
+            let corners = wall.screen(aspect).corners(aspect);
             if let Err(error) = event
                 .draw
                 .pipeline_quads(pipeline, &[PipelineQuad::spanning(corners, 0xFFFF_FFFF)])
@@ -777,19 +1028,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commands_read_their_numbers_and_sources() {
-        assert_eq!(slot_index(Some("1")), Ok(0));
-        assert_eq!(slot_index(Some("4")), Ok(3));
-        assert!(slot_index(Some("5")).is_err());
-        assert!(slot_index(None).is_err());
-        assert_eq!(width(Some("3,5")), Ok(3.5));
-        assert!(width(Some("0")).is_err());
+    fn commands_read_their_sources() {
         assert_eq!(
-            rest_source("wincraft place 1 4 Figure 1 - MATLAB", 4),
+            rest_source("wincraft source Figure 1 - MATLAB", 2),
             Ok(Source::Window("Figure 1 - MATLAB".into()))
         );
-        assert_eq!(rest_source("wincraft source 2 monitor 2", 3), Ok(Source::Monitor(2)));
-        assert!(rest_source("wincraft place 1 4", 4).is_err());
+        assert_eq!(rest_source("wincraft source monitor 2", 2), Ok(Source::Monitor(2)));
+        assert!(rest_source("wincraft source", 2).is_err());
     }
 
     #[test]
@@ -824,5 +1069,22 @@ mod tests {
         assert_eq!((state.held, state.held_slot), ([false, true, false], Some(1)));
         state.button(Spot { slot: 1, uv: [0.1, 0.1] }, Button::Right, false);
         assert_eq!((state.held, state.held_slot), ([false; 3], None));
+    }
+
+    #[test]
+    fn a_screen_that_goes_away_lets_go_of_its_slot_and_its_control() {
+        let mut state = State::default();
+        let wall = walls::walls(
+            &[(("d".to_owned(), [0, 0, 0]), walls::Facing::from_properties("south", "north").unwrap())]
+                .into_iter()
+                .collect(),
+        )
+        .remove(0);
+        state.slots[0].wall = Some(wall);
+        state.slots[0].source = Some(Source::Monitor(1));
+        state.control = Some(Control { slot: 0, pointer: [0.5, 0.5], motion: None });
+        state.set_slot(0, None);
+        assert!(state.slots[0].wall.is_none() && state.slots[0].source.is_none());
+        assert!(state.control.is_none());
     }
 }

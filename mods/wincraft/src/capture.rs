@@ -88,7 +88,6 @@ pub struct Frame {
 
 /// The newest frame of a screen's source, and the thread that makes it.
 pub struct Feed {
-    source: Source,
     latest: Arc<Mutex<Option<Arc<Frame>>>>,
     generation: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -109,16 +108,11 @@ impl Feed {
                 .ok()
         };
         Self {
-            source,
             latest,
             generation,
             stop,
             thread,
         }
-    }
-
-    pub fn source(&self) -> &Source {
-        &self.source
     }
 
     /// The newest frame and its number (0 before the first, or while the source is missing).
