@@ -774,7 +774,7 @@ mod tests {
                 tick(game, vec![]);
             }
             let sent = packets(&rx);
-            assert_eq!(refusals(&sent), []);
+            assert!(refusals(&sent).is_empty());
             assert_eq!(guest(game).dimension, "minecraft:the_nether");
         });
     }
