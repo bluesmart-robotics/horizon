@@ -124,6 +124,11 @@ pub(super) struct Kept {
 }
 
 impl Kept {
+    /// The color picture of the view numbered `id` drawn this frame, and its size.
+    pub(super) fn target_picture(&self, id: u64) -> Option<(&wgpu::TextureView, [u32; 2])> {
+        self.targets.get(&id).map(|t| (&t.color_view, t.size))
+    }
+
     /// `entity` is gfx.rs's `entity_pipeline_with`.
     pub fn new(
         solid: SolidPipeline,

@@ -56,6 +56,30 @@ fn within_reach(p: &Passage, point: [f64; 3]) -> bool {
     nearest.iter().map(|v| v * v).sum::<f64>() <= reach * reach
 }
 
+/// How far above the feet a crossing is tested: the middle of a standing player.
+const CROSS_HEIGHT: f64 = 0.9;
+
+/// Whether the move from `from` to `to` goes through `p`'s opening: from one side of its plane
+/// to the other, meeting the plane inside its rectangle.
+fn goes_through(p: &Passage, from: [f64; 3], to: [f64; 3]) -> bool {
+    let (w, h) = (p.axis_w, p.axis_h);
+    let n = [
+        w.y * h.z - w.z * h.y,
+        w.z * h.x - w.x * h.z,
+        w.x * h.y - w.y * h.x,
+    ];
+    let o = [p.origin.x, p.origin.y, p.origin.z];
+    let side = |q: [f64; 3]| (0..3).map(|k| n[k] * (q[k] - o[k])).sum::<f64>();
+    let (s0, s1) = (side(from), side(to));
+    if !(s0 > 0.0 && s1 <= 0.0 || s0 < 0.0 && s1 >= 0.0) {
+        return false;
+    }
+    let t = s0 / (s0 - s1);
+    let at = [0, 1, 2].map(|k| from[k] + (to[k] - from[k]) * t - o[k]);
+    let dot = |a: Vec3| at[0] * a.x + at[1] * a.y + at[2] * a.z;
+    dot(w).abs() <= p.width / 2.0 && dot(h).abs() <= p.height / 2.0
+}
+
 /// The chunk holding `point`.
 fn chunk_of(point: [f64; 3]) -> (i32, i32) {
     (
@@ -129,6 +153,55 @@ impl Game<'_> {
         self.passages.crossing = Some(passage);
         self.passages.refused = None;
         Ok(())
+    }
+
+    /// The held passages as the renderer draws through them (`gfx::portals`), each frame.
+    pub(in crate::game) fn portal_openings(&self) -> Vec<horizon_client::gfx::portals::PortalOpening> {
+        let v = |v: Vec3| glam::DVec3::new(v.x, v.y, v.z);
+        self.passages
+            .held
+            .iter()
+            .map(|(id, p)| horizon_client::gfx::portals::PortalOpening {
+                id: id.raw(),
+                origin: v(p.origin),
+                axis_w: v(p.axis_w),
+                axis_h: v(p.axis_h),
+                width: p.width,
+                height: p.height,
+                destination: v(p.destination),
+                quarter_turns: (yaw_turn(p) / 90.0).rem_euclid(4.0) as u8,
+                scale: p.scale,
+                far_level: p.destination_level.is_some(),
+            })
+            .collect()
+    }
+
+    /// Crosses, as Immersive Portals' client does, a held passage whose opening the player's
+    /// body went through this tick: the move from last tick's place to this one's, taken at
+    /// the middle of a standing player (`CROSS_HEIGHT` above the feet), meets the opening's
+    /// rectangle. Nothing while one waits for the server or no passage is held.
+    pub(in crate::game) fn tick_passage_crossing(&mut self) {
+        if self.passages.held.is_empty() || self.passages.crossing.is_some() {
+            return;
+        }
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let up = |p: Motion| [p.x, p.y + CROSS_HEIGHT, p.z];
+        let (from, to) = (up(self.previous_position), up(player.position));
+        let mut through: Vec<_> = self
+            .passages
+            .held
+            .iter()
+            .filter(|(_, p)| goes_through(p, from, to))
+            .map(|(id, _)| *id)
+            .collect();
+        through.sort_unstable();
+        if let Some(id) = through.first() {
+            if let Err(why) = self.cross_passage(*id) {
+                log::debug!("Horizon: walked through passage {} but not crossed: {why:?}", id.raw());
+            }
+        }
     }
 
     /// `ClientHost::held_passages`, by number.
@@ -336,7 +409,7 @@ impl Game<'_> {
 mod tests {
     use super::super::native_guest_turn_tests::with_guests;
     use super::super::native_passages::tests::{doorway, listen, packets, passage_messages};
-    use super::{carried, turned, within_reach, yaw_turn};
+    use super::{carried, goes_through, turned, within_reach, yaw_turn};
     use crate::game::Dim;
     use horizon_client::chunk::Chunk;
     use horizon_client::lan::guest::InboxItem;
@@ -647,6 +720,18 @@ mod tests {
             tick(game, vec![cross(1, far)]);
             refused(game, 1, Refusal::TooFar { limit: 20 }, far);
         });
+    }
+
+    /// A move through the doorway's rectangle goes through it, either way; one beside it, one
+    /// that stops short of the plane or one along it does not.
+    #[test]
+    fn a_move_through_the_opening_goes_through_it() {
+        let p = doorway(); // 2 wide along x, 3 tall, centred at (0.5, 65.5, 8.5)
+        assert!(goes_through(&p, [0.5, 65.0, 8.0], [0.5, 65.0, 9.0]));
+        assert!(goes_through(&p, [1.2, 66.5, 9.0], [1.2, 66.5, 8.2]));
+        assert!(!goes_through(&p, [2.0, 65.0, 8.0], [2.0, 65.0, 9.0]), "beside it");
+        assert!(!goes_through(&p, [0.5, 65.0, 8.0], [0.5, 65.0, 8.4]), "short of it");
+        assert!(!goes_through(&p, [0.0, 65.0, 8.5], [1.0, 65.0, 8.5]), "along it");
     }
 
     /// What `player_passage_cross` heard.

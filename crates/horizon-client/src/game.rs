@@ -8245,6 +8245,11 @@ impl Game<'_> {
             self.gui.atlas.font.reseed(self.visual_ticks() as i64);
         }
         self.glint_frame = self.capture_glint_frame();
+        // The passages the renderer draws through this frame (`gfx::portals`).
+        let openings = self.portal_openings();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_portal_openings(openings);
+        }
         if self.renderer.as_mut().is_some_and(|r| r.display_changed()) {
             self.apply_ui_settings();
         }

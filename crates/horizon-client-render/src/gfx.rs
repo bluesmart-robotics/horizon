@@ -796,6 +796,7 @@ pub(crate) mod upload;
 mod upload_retry;
 use upload_retry::UploadRetries;
 pub mod cube_capture;
+pub mod portals;
 mod view;
 mod view_sections;
 mod visbuffer;
@@ -2025,6 +2026,8 @@ pub struct Renderer {
     /// Native mods' world views' targets and pipelines, and the largest side the device gives one.
     world_views: world_views::Kept,
     world_view_side: u32,
+    /// The passages drawn through (this fork's `portals`).
+    portals: portals::Portals,
     /// A panorama capture in progress (`cube_capture`).
     cube: cube_capture::Job,
     entity_pipeline: wgpu::RenderPipeline,
@@ -5574,6 +5577,7 @@ impl Renderer {
             mirror_no_room: None,
             world_views: views,
             world_view_side: max_side,
+            portals: Default::default(),
             cube: Default::default(),
             entity_pipeline,
             static_entity_pipeline,
@@ -9122,7 +9126,7 @@ impl Renderer {
         let views = ViewSet::single(self.screen_view(fov_degrees, yaw, pitch, depth_far));
         let planes = frustum(views.cull().view_proj(bob));
         let camera_view = Frustum { planes, warp: None }.warped(self.world_warp);
-        self.ask_world_views(camera, depth_far, camera_view)
+        self.ask_world_views(camera, [yaw, pitch, fov_degrees], depth_far, camera_view)
     }
     /// This frame's world warp (`Frame::world_warp`), set before the culls made outside its
     /// draw (`camera_frustum`, `camera_frustum_with_jitter`) so they bend each box as the draw
@@ -12852,6 +12856,7 @@ impl Renderer {
             || (taa && self.world_post.taa)
             || oit_on
             || native_render::needs().world_depth
+            || self.portals.any()
             || fg;
         // The pack's program reads the vertices this frame's draws bind.
         let matching_layout = flat_frame == self.pack_terrain_flat;
@@ -15232,6 +15237,24 @@ impl Renderer {
         }
         if !frame.title {
             self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
+            {
+                let (depth, depth_size) = match &scaled {
+                    Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),
+                    None => (self.depth.as_ref().expect(WINDOW_DEPTH), size),
+                };
+                let depth = (depth_size == size && self.msaa_samples() == 1).then_some(depth);
+                // The depth view borrows the renderer: the openings draw from a clone.
+                let depth = depth.cloned();
+                self.draw_portals(portals::PortalTarget {
+                    encoder: &mut encoder,
+                    color_view: &view_target,
+                    color_format: self.output.frame.overlay_format,
+                    size,
+                    depth: depth.as_ref(),
+                    view_proj: jittered,
+                    camera: frame.camera,
+                });
+            }
             if native_render::world_drawn_hooked() {
                 let (depth, depth_size) = match &scaled {
                     Some((_, depth)) => (depth, self.world_post.size().unwrap_or(size)),

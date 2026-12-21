@@ -46,11 +46,21 @@ impl Sections {
     /// The views mods ask for (`native_render::world_views`) that a device whose textures are at
     /// most `max_side` pixels a side draws, the views seen in a view before it; none, and no
     /// call, while no mod listens.
-    fn ask(&mut self, max_side: u32, cube: Option<native_render::WorldView>) {
+    fn ask(
+        &mut self,
+        max_side: u32,
+        cube: Option<native_render::WorldView>,
+        portals: Vec<native_render::WorldView>,
+    ) {
         self.views.begin(max_side);
         if native_render::world_views_hooked() {
             native_render::world_views(&mut self.views);
             self.views.order();
+        }
+        // The passages seen through (`portals`), after the mods' views: a refusal (no room
+        // left) leaves that opening bare this frame.
+        for view in portals {
+            let _ = self.views.push(view);
         }
         // A panorama capture's face (`cube_capture`) comes after the mods' views, in a place of
         // its own: they keep all of theirs. A refusal is logged, and the face asked again next
@@ -165,13 +175,15 @@ impl Renderer {
     pub(super) fn ask_world_views(
         &mut self,
         camera: DVec3,
+        look: [f32; 3],
         far: f32,
         frustum: Frustum,
     ) -> JoinedFrusta {
         let max_side = self.world_view_side;
         let cube = self.cube_view(camera);
+        let portals = self.portal_views(camera, look);
         let sections = &mut self.world_views.sections;
-        sections.ask(max_side, cube);
+        sections.ask(max_side, cube, portals);
         sections.asked = true;
         let views = sections.views.views().iter().map(|v| Frustum {
             planes: super::frustum(ViewCamera::new(v, camera, far).view_proj),
@@ -180,6 +192,11 @@ impl Renderer {
         let seen = JoinedFrusta::new(frustum, views);
         sections.seen = Some(seen);
         seen
+    }
+    /// The views through the openings seen from `camera` (`portals`), as big as the window.
+    fn portal_views(&mut self, camera: DVec3, look: [f32; 3]) -> Vec<native_render::WorldView> {
+        let size = [self.config.width, self.config.height];
+        self.portals.views(camera, look, size)
     }
     /// The last `ask_world_views`' views with the camera's frustum `frustum`.
     pub(super) fn asked_world_views(&self, frustum: Frustum) -> JoinedFrusta {
@@ -208,8 +225,12 @@ impl Renderer {
         } else if frame.title {
             sections.views.begin(self.world_view_side);
         } else if !sections.asked {
-            sections.ask(self.world_view_side, cube);
+            let look = [frame.yaw, frame.pitch, frame.fov_degrees];
+            let portals = self.portal_views(frame.camera, look);
+            let sections = &mut self.world_views.sections;
+            sections.ask(self.world_view_side, cube, portals);
         }
+        let sections = &mut self.world_views.sections;
         sections.asked = false;
         let views = sections.views.views();
         for (k, out) in sections.visible.iter_mut().enumerate() {
