@@ -430,6 +430,13 @@ pub trait PlayersClientHost {
     #[access(WorldOnly)]
     fn last_passage_refusal(&self) -> Option<(PassageId, PassageCrossRefusal)>;
     /// Side: client.
+    /// The passages the window's server told it of in the player's level, by number: those
+    /// of the chunks it holds, each as registered (a passage into another level with its
+    /// `destination_level`). What a client mod draws through and crosses
+    /// ([`Self::cross_passage`]). Empty when not connected to a server.
+    #[access(WorldOnly)]
+    fn held_passages(&self) -> Vec<(PassageId, Passage)>;
+    /// Side: client.
     /// For a client mod: sets the local player's velocity, in blocks a tick, without sending
     /// any network packet (for predicted pushes such as conveyor belts and hover boots,
     /// typically called from `player_tick_pre`). Non-finite values, a spectator, or no local

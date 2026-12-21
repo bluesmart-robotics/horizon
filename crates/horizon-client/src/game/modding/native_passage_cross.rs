@@ -131,6 +131,13 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// `ClientHost::held_passages`, by number.
+    pub(super) fn held_passages(&self) -> Vec<(PassageId, Passage)> {
+        let mut held: Vec<_> = self.passages.held.iter().map(|(id, p)| (*id, *p)).collect();
+        held.sort_unstable_by_key(|(id, _)| *id);
+        held
+    }
+
     /// `ClientHost::last_passage_refusal`.
     pub(super) fn last_passage_refusal(&self) -> Option<(PassageId, Refusal)> {
         self.passages.refused
