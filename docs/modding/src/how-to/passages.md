@@ -12,6 +12,7 @@ let passage = mod_api::Passage {
     destination: mod_api::Vec3::new(100.5, 65.5, 8.5), // where the centre comes out
     turn: mod_api::PassageTurn::Clockwise90,
     destination_level: None, // the passage's own level; `Some(key)` for another open level
+    scale: 1.0, // the far side's size over the opening's: 4.0 makes the player 4 times bigger
     ..mod_api::Passage::default()
 };
 match level.register_passage(host, passage) {
@@ -21,10 +22,12 @@ match level.register_passage(host, passage) {
 ```
 
 - **The shape.** `origin` is the centre of a rectangle, `width` blocks along `axis_w` and `height` along `axis_h`. Both axes are unit vectors at a right angle. The far side is the same rectangle centred on `destination`, turned about the vertical axis by `turn`: a clockwise quarter turn takes south (+z) to west (-x), as vanilla's `Rotation` does. A passage leads one way, so a way back is a second passage.
+- **Scale.** `scale` (1 by default, from 1/16 to 16 as `minecraft:scale`) makes the far side that many times the opening's size: a point `d` from `origin` comes out `d * scale` from `destination` (`Passage::carry_point`), a velocity is multiplied by it (`carry_motion`), and the server multiplies the crossing player's `minecraft:scale` base by it, within that range. A passage back from a scaled one has `1 / scale`. Passages that all have scale 1 travel as upstream's kind 0, so an upstream client still reads them.
 - **Refusals.** Registration returns a `PassageRegistrationError` and registers nothing:
   - `Stale`: the level handle is from an earlier open of the world.
   - `Unavailable`: the call came from a client.
-  - `NotFinite`: a coordinate or a size is NaN or infinite.
+  - `NotFinite`: a coordinate, a size or the scale is NaN or infinite.
+  - `BadScale`: `scale` is outside 1/16 to 16.
   - `BadAxes`: an axis is not a unit vector, or the axes are not at a right angle.
   - `BadSize { max: 32 }`: a side is not above 0 and at most 32 blocks.
   - `OutsideWorld`: a corner at either end is past the positions vanilla's server accepts from a client: 30,000,000 blocks across, 20,000,000 up or down.
@@ -57,4 +60,6 @@ match host.cross_passage(id) {
 
 ## Into another level
 
-`destination_level: Some(key)` makes `destination` a point in that level. Registration refuses a level that is not open, and the passage's own level, with `UnknownLevel`; leave the field `None` for a passage within its level. Such a passage is registered and can be removed as any other, but until clients can follow a player into another level it is not sent to them, and a crossing of it is refused `PassageCrossRefusal::FarLevel` on the server, with the player put back. A client never holds it, so `host.cross_passage(id)` on the client returns `UnknownPassage`.
+`destination_level: Some(key)` makes `destination` a point in that level. Registration refuses a level that is not open, and the passage's own level, with `UnknownLevel`; leave the field `None` for a passage within its level. Such a passage goes to the clients with its chunk like any other, carrying the level's id (an extended addition, kind 3), so `host` gives it back with its `destination_level` and a client mod can draw that level through it.
+
+Crossing it, the client moves nothing itself: it sends the crossing and waits. The server makes the same checks, except that the far end's chunk is not checked (the travel loads it), hears `player_passage_cross`, then sends the player to the carried point in that level, turned by the passage, as `/execute in <level> run tp` does: a Respawn that keeps the player's data, then its position, which ends the crossing on the client. A client that views the level (a mod's chunk areas there) swaps it in with no loading screen and no chunk sent again. The motion is kept as the teleport keeps it, not turned. A level that closed since registration refuses the crossing `FarLevel`. On any Respawn the client drops the passages it held, and the server sends it those of the chunks it tracks in the level it entered at the end of that tick.

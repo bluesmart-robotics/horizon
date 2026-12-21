@@ -48,6 +48,10 @@ pub(crate) struct Passages {
     pub(super) crossing: Option<PassageId>,
     /// The server's refusal of the client's last crossing, until the next.
     pub(super) refused: Option<(PassageId, mod_api::PassageCrossRefusal)>,
+    /// The level each Horizon client was in at the last flush: a client that changed level
+    /// is sent the passages of the chunks it tracks there (`resend_after_travel`), since a
+    /// travel into a viewed level sends none of its chunks again.
+    guest_levels: FxHashMap<u128, String>,
 }
 
 #[derive(Default)]
@@ -77,6 +81,37 @@ pub(crate) enum HeldRefusal {
 }
 
 impl Passages {
+    /// Sends each Horizon client that is in another level than at the last call the
+    /// passages of the chunks it tracks there; the client dropped the old level's on the
+    /// travel's Respawn. Nothing while no passage lives.
+    fn resend_after_travel(&mut self, hub: &horizon_client::lan::hub::Hub) {
+        if self.index.is_empty() {
+            self.guest_levels.clear();
+            return;
+        }
+        self.guest_levels
+            .retain(|uuid, _| hub.guests.iter().any(|g| g.uuid == *uuid));
+        for g in hub.guests.iter() {
+            let before = self.guest_levels.insert(g.uuid, String::from(&g.dimension));
+            if before.is_none_or(|level| g.dimension == level) {
+                continue;
+            }
+            let key = mod_api::__private::dimension_key(&g.dimension);
+            let Some(level) = self.levels.get(&key) else {
+                continue;
+            };
+            let forms: Vec<_> = level
+                .chunks
+                .iter()
+                .filter(|(chunk, _)| g.tracks_chunk(&g.dimension, (chunk[0], chunk[1])))
+                .flat_map(|(_, list)| list.iter().map(|(id, p)| form(*id, p)))
+                .collect();
+            for batch in forms.chunks(horizon_protocol::passage_sync::MAX_COUNT) {
+                g.send_passage_sync(&Message::Add(batch.to_vec()));
+            }
+        }
+    }
+
     /// Level `key` closed (`LevelEvent.Unload`): its passages and their untold changes go.
     pub(in crate::game) fn retire_level(&mut self, key: DimensionKey) {
         if self.levels.remove(&key).is_none() && self.dirty.is_empty() {
@@ -200,6 +235,7 @@ impl Game<'_> {
         if !self.passages.index.is_empty() {
             hub.chunk_watches.record_for_passages();
         }
+        self.passages.resend_after_travel(hub);
         if self.passages.dirty.is_empty() {
             return;
         }
@@ -215,9 +251,6 @@ impl Game<'_> {
                     let Some(p) = passages.find(key, id) else {
                         continue;
                     };
-                    if p.destination_level.is_some() {
-                        continue;
-                    }
                     (key, chunk, Message::Add(vec![form(id, &p)]))
                 }
                 Dirty::Removed(key, chunk) => (key, chunk, Message::Remove(vec![id.raw()])),
@@ -253,10 +286,7 @@ impl Game<'_> {
         if !g.tracks_chunk(level.dimension_id(), (chunk[0], chunk[1])) {
             return;
         }
-        let told: Vec<_> = list
-            .iter()
-            .filter(|(_, p)| p.destination_level.is_none())
-            .collect();
+        let told: Vec<_> = list.iter().collect();
         if told.is_empty() {
             return;
         }
@@ -316,6 +346,11 @@ impl Game<'_> {
         Ok(())
     }
 
+    /// The window changed level (a Respawn): the passages it held go with the level left.
+    pub(in crate::game) fn drop_held_passages(&mut self) {
+        self.passages.held.clear();
+    }
+
     /// The window forgot chunk `(x, z)`: the passages of that chunk go with it.
     pub(super) fn forget_chunk_passages(&mut self, x: i32, z: i32) {
         if !self.passages.held.is_empty() {
@@ -330,7 +365,7 @@ fn check(p: &Passage) -> Result<(), Refused> {
     let finite = [p.origin, p.axis_w, p.axis_h, p.destination]
         .into_iter()
         .flat_map(parts)
-        .chain([p.width, p.height])
+        .chain([p.width, p.height, p.scale])
         .all(f64::is_finite);
     if !finite {
         return Err(Refused::NotFinite);
@@ -347,10 +382,17 @@ fn check(p: &Passage) -> Result<(), Refused> {
     if !side(p.width) || !side(p.height) {
         return Err(Refused::BadSize { max: MAX_SIDE });
     }
-    let ends = [(p.origin, w, h), (p.destination, p.turned(w), p.turned(h))];
-    for (centre, w, h) in ends {
+    let (min, max) = Passage::SCALE_RANGE;
+    if !(min..=max).contains(&p.scale) {
+        return Err(Refused::BadScale);
+    }
+    let ends = [
+        (p.origin, w, h, 1.0),
+        (p.destination, p.turned(w), p.turned(h), p.scale),
+    ];
+    for (centre, w, h, k) in ends {
         for (sw, sh) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
-            let (a, b) = (sw * p.width, sh * p.height);
+            let (a, b) = (sw * p.width * k, sh * p.height * k);
             let corner = [
                 centre.x + w.x * a + h.x * b,
                 centre.y + w.y * a + h.y * b,
@@ -387,6 +429,11 @@ fn form(id: PassageId, p: &Passage) -> PassageForm {
         height: p.height,
         destination: v(p.destination),
         turn: turn_index(p.turn),
+        scale: p.scale,
+        level: p
+            .destination_level
+            .and_then(mod_api::__private::dimension_id)
+            .map(String::from),
     }
 }
 
@@ -405,7 +452,8 @@ fn passage(f: &PassageForm) -> Passage {
             3 => PassageTurn::Counterclockwise90,
             _ => PassageTurn::None,
         },
-        destination_level: None,
+        destination_level: f.level.as_deref().map(mod_api::__private::dimension_key),
+        scale: f.scale,
     }
 }
 
@@ -433,6 +481,7 @@ pub(in crate::game) mod tests {
             destination: Vec3::new(100.5, 65.5, 8.5),
             turn: PassageTurn::Clockwise90,
             destination_level: None,
+            scale: 1.0,
         }
     }
 
@@ -447,6 +496,8 @@ pub(in crate::game) mod tests {
             height: 3.0,
             destination: [100.5, 65.5, 8.5],
             turn: 1,
+            scale: 1.0,
+            level: None,
         }
     }
 
@@ -527,6 +578,19 @@ pub(in crate::game) mod tests {
         assert_eq!(with(|p| p.height = -1.0), Err(Refused::BadSize { max: 32 }));
         assert_eq!(with(|p| p.width = 32.5), Err(Refused::BadSize { max: 32 }));
         assert_eq!(with(|p| p.width = 32.0), Ok(()));
+        // A scale outside 1/16 to 16 is refused; a 16 times bigger far side whose corner
+        // leaves the world too (3 blocks tall at 20,000,000 - 20 up, 48 there).
+        assert_eq!(with(|p| p.scale = 16.0), Ok(()));
+        assert_eq!(with(|p| p.scale = 16.5), Err(Refused::BadScale));
+        assert_eq!(with(|p| p.scale = 0.05), Err(Refused::BadScale));
+        assert_eq!(with(|p| p.scale = f64::NAN), Err(Refused::NotFinite));
+        assert_eq!(
+            with(|p| {
+                p.destination.y = 19_999_980.0;
+                p.scale = 16.0;
+            }),
+            Err(Refused::OutsideWorld)
+        );
         // The far side's corner: 29,999,999.5 + 1 east is past 30,000,000.
         assert_eq!(
             with(|p| p.destination.x = 29_999_999.5),
@@ -679,11 +743,11 @@ pub(in crate::game) mod tests {
         });
     }
 
-    /// A passage into another level is registered but not sent: neither at the tick's end
-    /// nor after its chunk. The client hears only of the passage within the level.
+    /// A passage into another level goes to the client with its chunk, as one within the
+    /// level does, carrying the level's id.
     #[test]
     #[ignore = "daily"]
-    fn a_passage_into_another_level_is_not_sent_to_the_clients() {
+    fn a_passage_into_another_level_is_sent_with_its_level() {
         with_guests(|game| {
             game.enter_level(Dim::Nether).unwrap();
             game.enter_level(Dim::Overworld).unwrap();
@@ -717,9 +781,13 @@ pub(in crate::game) mod tests {
                 game.tick_lan(false);
                 sent.extend(packets(&receivers[0]));
             }
+            let far = PassageForm {
+                level: Some("minecraft:the_nether".into()),
+                ..doorway_form(1)
+            };
             assert_eq!(
                 passage_messages(&sent),
-                [Message::Add(vec![doorway_form(2)])]
+                [Message::Add(vec![far, doorway_form(2)])]
             );
         });
     }

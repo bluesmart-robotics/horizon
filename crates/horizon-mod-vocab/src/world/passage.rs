@@ -9,7 +9,7 @@ use crate::{DimensionKey, Vec3};
 /// It leads one way: a way back is a second passage. Built with a literal ending in
 /// `..Passage::default()`; the default (no size, at the origin) is refused until given a size
 /// and axes.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 // exhaustive: the opening's rectangle and where it leads; mods build it with a literal
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct Passage {
@@ -28,13 +28,54 @@ pub struct Passage {
     /// How the far side is turned about the vertical axis.
     pub turn: PassageTurn,
     /// The level `destination` is in: `None` for the passage's own level. Another level must
-    /// be open when the passage is registered, and a passage into one is not sent to clients
-    /// and is refused `PassageCrossRefusal::FarLevel` when crossed, until clients can follow
-    /// a player into another level.
+    /// be open when the passage is registered. Crossing it, the server sends the player there
+    /// as `/execute in <level> run tp` does; a client viewing that level swaps it in without
+    /// a loading screen.
     pub destination_level: Option<DimensionKey>,
+    /// How much bigger the far side is than the opening (Immersive Portals' `scaling`): a
+    /// point `d` from the opening's centre comes out `d * scale` from `destination`, a
+    /// velocity is multiplied by it, and the server multiplies the crossing player's
+    /// `minecraft:scale` attribute by it. 1 by default; from 1/16 to 16, as that attribute.
+    pub scale: f64,
+}
+
+impl Default for Passage {
+    fn default() -> Self {
+        Self {
+            origin: Vec3::default(),
+            axis_w: Vec3::default(),
+            axis_h: Vec3::default(),
+            width: 0.0,
+            height: 0.0,
+            destination: Vec3::default(),
+            turn: PassageTurn::None,
+            destination_level: None,
+            scale: 1.0,
+        }
+    }
 }
 
 impl Passage {
+    /// The smallest and largest [`Passage::scale`]: those of vanilla's `minecraft:scale`.
+    pub const SCALE_RANGE: (f64, f64) = (1.0 / 16.0, 16.0);
+
+    /// Where `point` comes out: as far from `destination`, turned and scaled, as it is from
+    /// the opening's centre (Immersive Portals' `Portal.transformPoint`).
+    pub fn carry_point(&self, point: Vec3) -> Vec3 {
+        let o = self.origin;
+        let d = self.carry_motion(Vec3::new(point.x - o.x, point.y - o.y, point.z - o.z));
+        Vec3::new(
+            self.destination.x + d.x,
+            self.destination.y + d.y,
+            self.destination.z + d.z,
+        )
+    }
+    /// A velocity or an offset as it comes out: turned, then scaled
+    /// (`TeleportationUtil.transformEntityVelocity`).
+    pub fn carry_motion(&self, v: Vec3) -> Vec3 {
+        let t = self.turned(v);
+        Vec3::new(t.x * self.scale, t.y * self.scale, t.z * self.scale)
+    }
     /// The chunk the engine keys the passage to (`[x, z]`): the one that holds `origin`.
     /// A client is told of the passage while it holds this chunk, and the per-chunk cap
     /// counts here.
@@ -130,6 +171,8 @@ pub enum PassageRegistrationError {
     NoIdsLeft,
     /// `destination_level` is not an open level, or is the passage's own level.
     UnknownLevel,
+    /// `scale` is outside [`Passage::SCALE_RANGE`].
+    BadScale,
 }
 
 impl From<crate::LevelReadError> for PassageRegistrationError {
@@ -210,6 +253,32 @@ pub enum PassageCrossRefusal {
     FarEndNotTracked,
     /// A mod's `player_passage_cross` cancelled the crossing.
     Vetoed,
-    /// The passage leads into another level, which a crossing cannot reach yet.
+    /// The passage leads into a level that is no longer open, or the travel there failed.
     FarLevel,
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    /// A point a block east and 2 up from the opening comes out, through a quarter turn at
+    /// scale 4, 4 blocks south and 8 up from the destination; a velocity is turned and scaled.
+    #[test]
+    fn a_scaled_passage_carries_points_and_motion_out_bigger() {
+        let p = Passage {
+            origin: Vec3::new(10.0, 64.0, 10.0),
+            destination: Vec3::new(100.0, 70.0, 0.0),
+            turn: PassageTurn::Counterclockwise90,
+            scale: 4.0,
+            ..Passage::default()
+        };
+        assert_eq!(
+            p.carry_point(Vec3::new(11.0, 66.0, 10.0)),
+            Vec3::new(100.0, 78.0, -4.0)
+        );
+        assert_eq!(
+            p.carry_motion(Vec3::new(0.0, -0.5, 0.25)),
+            Vec3::new(1.0, -2.0, 0.0)
+        );
+    }
 }

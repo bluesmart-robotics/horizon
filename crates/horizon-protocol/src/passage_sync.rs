@@ -7,7 +7,11 @@
 //! for an addition that many passages (the server's number as a long, the opening's centre
 //! and its two axes as three doubles each, its width and height, the centre's destination,
 //! then the turn as a byte), for a removal that many numbers. A refusal (2) has the
-//! passage's number as a long and the reason as a byte.
+//! passage's number as a long and the reason as a byte. An extended addition (3, this
+//! fork's) is an addition whose passages each end with their scale as a double, then a
+//! boolean and, if true, the id of the level the destination is in (at most
+//! [`MAX_LEVEL_ID`] characters); a message whose passages all have scale 1 and lead within
+//! their level goes as kind 0, so an upstream client reads it.
 use crate::{
     Error, Result,
     buf::{Reader, Writer},
@@ -18,11 +22,13 @@ pub const CHANNEL: &str = "horizon:passage_sync";
 /// The serverbound channel of a crossing: the passage's number as a long, then the
 /// player's feet before it as three doubles.
 pub const CROSS_CHANNEL: &str = "horizon:passage_cross";
+/// The longest level id an extended addition carries.
+pub const MAX_LEVEL_ID: usize = 256;
 /// Passages or numbers in one message at most: a level's cap.
 pub const MAX_COUNT: usize = 256;
 
 /// One passage as it travels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PassageForm {
     /// The server's number for it.
     pub id: u64,
@@ -34,6 +40,10 @@ pub struct PassageForm {
     pub destination: [f64; 3],
     /// Clockwise quarter turns about the vertical axis, 0 to 3.
     pub turn: u8,
+    /// How much bigger the far side is (`Passage::scale`); 1 for kind 0.
+    pub scale: f64,
+    /// The level the destination is in, if not the passage's own (`destination_level`).
+    pub level: Option<String>,
 }
 
 /// A change to what a client holds.
@@ -81,7 +91,8 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
     match message {
         Message::Add(passages) => {
             check_count(passages.len())?;
-            w.varint(0);
+            let scaled = passages.iter().any(|p| p.scale != 1.0 || p.level.is_some());
+            w.varint(if scaled { 3 } else { 0 });
             w.varint(passages.len() as i32);
             for p in passages {
                 if p.turn > 3 {
@@ -95,6 +106,16 @@ pub fn encode(message: &Message) -> Result<Vec<u8>> {
                 w.f64(p.height);
                 p.destination.iter().for_each(|&c| w.f64(c));
                 w.u8(p.turn);
+                if scaled {
+                    w.f64(p.scale);
+                    w.bool(p.level.is_some());
+                    if let Some(level) = &p.level {
+                        if level.len() > MAX_LEVEL_ID {
+                            return Err(Error::new("passage sync: level id too long"));
+                        }
+                        w.string(level);
+                    }
+                }
             }
         }
         Message::Remove(ids) => {
@@ -125,7 +146,7 @@ pub fn decode(data: &[u8]) -> Result<Message> {
     let mut r = Reader::new(data);
     let vec3 = |r: &mut Reader| -> Result<[f64; 3]> { Ok([r.f64()?, r.f64()?, r.f64()?]) };
     let message = match r.varint()? {
-        0 => {
+        kind @ (0 | 3) => {
             let n = r.count(MAX_COUNT)?;
             let mut passages = r.vec_for(n)?;
             for _ in 0..n {
@@ -137,6 +158,17 @@ pub fn decode(data: &[u8]) -> Result<Message> {
                 if turn > 3 {
                     return Err(Error::new(format!("passage sync: turn {turn}")));
                 }
+                let (scale, level) = if kind == 3 {
+                    let scale = r.f64()?;
+                    let level = if r.bool()? {
+                        Some(r.string(MAX_LEVEL_ID)?)
+                    } else {
+                        None
+                    };
+                    (scale, level)
+                } else {
+                    (1.0, None)
+                };
                 Reader::grow_charged(&mut passages, n);
                 passages.push(PassageForm {
                     id,
@@ -147,6 +179,8 @@ pub fn decode(data: &[u8]) -> Result<Message> {
                     height,
                     destination,
                     turn,
+                    scale,
+                    level,
                 });
             }
             Message::Add(passages)
@@ -188,6 +222,8 @@ mod tests {
             height: 3.0,
             destination: [100.5, 70.0, -20.0],
             turn: 1,
+            scale: 1.0,
+            level: None,
         };
         let add = Message::Add(vec![passage]);
         let bytes = encode(&add).unwrap();
@@ -231,7 +267,46 @@ mod tests {
         assert!(decode_cross(&long).is_err());
     }
 
-    /// An unknown kind, a turn past 3, too many entries, a cut payload and trailing
+    /// A scaled passage goes as kind 3 with its scale after the turn and reads back; one at
+    /// scale 1 goes as kind 0, as upstream sends it.
+    #[test]
+    fn a_scaled_passage_goes_as_kind_3() {
+        let plain = PassageForm {
+            id: 1,
+            origin: [0.5, 65.0, 8.0],
+            axis_w: [1.0, 0.0, 0.0],
+            axis_h: [0.0, 1.0, 0.0],
+            width: 2.0,
+            height: 3.0,
+            destination: [0.5, 65.0, 40.0],
+            turn: 0,
+            scale: 1.0,
+            level: None,
+        };
+        assert_eq!(encode(&Message::Add(vec![plain.clone()])).unwrap()[0], 0);
+        let big = PassageForm {
+            scale: 4.0,
+            ..plain.clone()
+        };
+        let bytes = encode(&Message::Add(vec![plain.clone(), big.clone()])).unwrap();
+        assert_eq!(bytes[0], 3);
+        // kind, count, then per passage the long, 14 doubles, the turn, the scale, no level
+        assert_eq!(bytes.len(), 2 + 2 * (8 + 14 * 8 + 1 + 8 + 1));
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Message::Add(vec![plain.clone(), big])
+        );
+        // a passage into the Nether carries the level's id
+        let far = PassageForm {
+            level: Some("minecraft:the_nether".into()),
+            ..plain
+        };
+        let bytes = encode(&Message::Add(vec![far.clone()])).unwrap();
+        assert_eq!(bytes[0], 3);
+        assert_eq!(decode(&bytes).unwrap(), Message::Add(vec![far]));
+    }
+
+    /// An unknown kind (4: 3 is this fork's extended addition), a turn past 3, too many entries, a cut payload and trailing
     /// bytes are refused both ways.
     #[test]
     fn a_bad_message_is_refused() {
@@ -244,8 +319,10 @@ mod tests {
             height: 1.0,
             destination: [0.0; 3],
             turn: 4,
+            scale: 1.0,
+            level: None,
         };
-        assert!(encode(&Message::Add(vec![turned])).is_err());
+        assert!(encode(&Message::Add(vec![turned.clone()])).is_err());
         assert!(encode(&Message::Remove(vec![0; 257])).is_err());
         let mut bytes = encode(&Message::Add(vec![PassageForm { turn: 3, ..turned }])).unwrap();
         assert!(decode(&bytes).is_ok());
@@ -254,7 +331,7 @@ mod tests {
         assert!(decode(&bytes).is_err());
         assert!(decode(&bytes[..last]).is_err());
         assert!(decode(&[2, 0]).is_err());
-        assert!(decode(&[3, 0]).is_err());
+        assert!(decode(&[4, 0]).is_err());
         assert!(decode(&[1, 0, 0]).is_err());
         // A count of 257.
         assert!(decode(&[1, 0x81, 0x02]).is_err());

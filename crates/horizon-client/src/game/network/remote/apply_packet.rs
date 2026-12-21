@@ -106,6 +106,10 @@ impl Game<'_> {
                 // pairs a vehicle again with ClientboundSetPassengersPacket).
                 self.selected = 0;
                 self.potions.effects.clear();
+                // The level left's passages go; the server tells those of the level
+                // entered (`Passages::resend_after_travel`), and its position packet ends a
+                // crossing into it.
+                self.drop_held_passages();
                 self.riding = None;
                 if let Some(player) = self.player.as_mut() {
                     player.entity_id = p.player_id;

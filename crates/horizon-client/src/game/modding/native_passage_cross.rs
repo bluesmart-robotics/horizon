@@ -14,21 +14,16 @@ use mod_api::{
     Vec3,
 };
 
-/// Where `point` comes out of `p`: as far from the destination, turned, as it is from the
-/// opening's centre (Immersive Portals' `Portal.transformPoint`).
-fn carried(p: &Passage, point: [f64; 3]) -> [f64; 3] {
-    let o = p.origin;
-    let d = p.turned(Vec3::new(point[0] - o.x, point[1] - o.y, point[2] - o.z));
-    [
-        p.destination.x + d.x,
-        p.destination.y + d.y,
-        p.destination.z + d.z,
-    ]
+/// Where `point` comes out of `p`: as far from the destination, turned and scaled, as it is
+/// from the opening's centre (Immersive Portals' `Portal.transformPoint`).
+fn carried(p: &Passage, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    let c = p.carry_point(Vec3::new(x, y, z));
+    [c.x, c.y, c.z]
 }
 
-/// `v` turned with `p`, as a velocity is (`TeleportationUtil.transformEntityVelocity`).
+/// `v` turned and scaled with `p`, as a velocity is (`TeleportationUtil.transformEntityVelocity`).
 fn turned(p: &Passage, [x, y, z]: [f64; 3]) -> [f64; 3] {
-    let v = p.turned(Vec3::new(x, y, z));
+    let v = p.carry_motion(Vec3::new(x, y, z));
     [v.x, v.y, v.z]
 }
 
@@ -111,6 +106,13 @@ impl Game<'_> {
         if !self.send_play(payload) {
             return Err(Error::Cancelled);
         }
+        if p.destination_level.is_some() {
+            // The server sends the player there (a Respawn, then its position): nothing
+            // moves here before it, and the next crossing waits for that position.
+            self.passages.crossing = Some(passage);
+            self.passages.refused = None;
+            return Ok(());
+        }
         // The send hook's listeners only read the host: the player is still there.
         let player = self.player.as_mut().expect("checked above");
         let [x, y, z] = carried(&p, from);
@@ -164,10 +166,68 @@ impl Game<'_> {
         let decided = self.decide_passage_cross(gi, id, from);
         let host = self.lan.as_mut().expect("the guest was found in the hub");
         match decided {
-            Ok((p, to)) => host
-                .hub
-                .follow_passage(gi, to, yaw_turn(&p), |v| turned(&p, v)),
+            Ok((p, to)) if p.destination_level.is_some() => {
+                if !self.travel_through_passage(gi, &p, to) {
+                    let host = self.lan.as_mut().expect("the guest was found in the hub");
+                    host.hub.refuse_passage(gi, cross.id, Refusal::FarLevel);
+                    return;
+                }
+                if p.scale != 1.0 {
+                    self.scale_crossing_player(gi, p.scale);
+                }
+            }
+            Ok((p, to)) => {
+                host.hub
+                    .follow_passage(gi, to, yaw_turn(&p), |v| turned(&p, v));
+                if p.scale != 1.0 {
+                    self.scale_crossing_player(gi, p.scale);
+                }
+            }
             Err(why) => host.hub.refuse_passage(gi, cross.id, why),
+        }
+    }
+
+    /// An accepted crossing of a passage into another level: guest `gi` travels to `to` in
+    /// that level as `/execute in <level> run tp` sends a player (a Respawn that keeps its
+    /// data, then its position), turned by the passage. A client that views the level swaps
+    /// it in without a loading screen (`viewed_levels/switch.rs`), as Immersive Portals'
+    /// client does. Its motion is kept as the teleport keeps it, not turned. False if the
+    /// travel could not be made.
+    fn travel_through_passage(&mut self, gi: usize, p: &Passage, to: [f64; 3]) -> bool {
+        let Some(level) = p.destination_level.and_then(mod_api::__private::dimension_id) else {
+            return false;
+        };
+        let Some(epoch) = self.native_lifecycle.epoch() else {
+            return false;
+        };
+        let Some((entity_id, yaw, pitch)) = self.lan.as_ref().map(|h| {
+            let g = &h.hub.guests[gi];
+            (g.entity_id, g.yaw, g.pitch)
+        }) else {
+            return false;
+        };
+        let entity = mod_api::EntityRef::new(epoch, entity_id as u32);
+        let rotation = [yaw + yaw_turn(p), pitch];
+        self.entity_teleport_to_level(entity, level, to, Some(rotation))
+    }
+
+    /// A scaled passage's crossing (`Passage::scale`): guest `gi`'s `minecraft:scale` base is
+    /// multiplied by `scale`, within the attribute's range, as Immersive Portals' Pehkui
+    /// support scales the player it carries. The attribute's sync tells the client.
+    fn scale_crossing_player(&mut self, gi: usize, scale: f64) {
+        const SCALE: &str = "minecraft:scale";
+        let Some(epoch) = self.native_lifecycle.epoch() else {
+            return;
+        };
+        let Some(entity_id) = self.lan.as_ref().map(|h| h.hub.guests[gi].entity_id) else {
+            return;
+        };
+        let living = mod_api::LivingRef::new(mod_api::EntityRef::new(epoch, entity_id as u32));
+        let base = self.living_attribute_base(living, SCALE).unwrap_or(1.0);
+        let (min, max) = Passage::SCALE_RANGE;
+        let scaled = (base * scale).clamp(min, max);
+        if !self.living_set_attribute_base(living, SCALE, scaled) {
+            log::debug!("Horizon: a scaled passage could not scale guest {gi}");
         }
     }
 
@@ -201,7 +261,7 @@ impl Game<'_> {
         }
         let p = self.check_passage_cross(gi, id, from)?;
         let to = carried(&p, from);
-        if !self.guest_holds_chunk(gi, chunk_of(to)) {
+        if p.destination_level.is_none() && !self.guest_holds_chunk(gi, chunk_of(to)) {
             return Err(Refusal::FarEndNotTracked);
         }
         Ok((p, to))
@@ -230,7 +290,11 @@ impl Game<'_> {
             .passages
             .find(level.dimension(), id)
             .ok_or(Refusal::UnknownPassage)?;
-        if p.destination_level.is_some() {
+        let far_open = p
+            .destination_level
+            .and_then(mod_api::__private::dimension_id)
+            .is_some_and(|id| self.level(id).is_some());
+        if p.destination_level.is_some() && !far_open {
             return Err(Refusal::FarLevel);
         }
         if !within_reach(&p, from) {
@@ -240,8 +304,10 @@ impl Game<'_> {
         if !self.guest_holds_chunk(gi, (cx, cz)) {
             return Err(Refusal::NearEndNotTracked);
         }
+        // A far level's end is loaded by the travel itself.
         let d = p.destination;
-        if !self.guest_holds_chunk(gi, chunk_of([d.x, d.y, d.z])) {
+        if p.destination_level.is_none() && !self.guest_holds_chunk(gi, chunk_of([d.x, d.y, d.z]))
+        {
             return Err(Refusal::FarEndNotTracked);
         }
         Ok(p)
@@ -593,11 +659,11 @@ mod tests {
         }
     }
 
-    /// A passage into another level is refused `FarLevel` however near the player is, and
-    /// the player stays: crossing another level waits for clients that can follow.
+    /// A passage into another open level is not refused: the server sends the player to the
+    /// carried point in that level (the doorway comes out 24 blocks east, turned a quarter).
     #[test]
     #[ignore = "daily"]
-    fn a_crossing_into_another_level_is_refused_far_level() {
+    fn a_crossing_into_another_level_travels_there() {
         with_guests(|game| {
             game.enter_level(Dim::Nether).unwrap();
             game.enter_level(Dim::Overworld).unwrap();
@@ -612,11 +678,12 @@ mod tests {
                 Ok(PassageId::from_raw(2))
             );
             tick(game, vec![cross(2, [0.5, 65.0, 8.25])]);
+            for _ in 0..3 {
+                tick(game, vec![]);
+            }
             let sent = packets(&rx);
-            let reason = refusal_code(Refusal::FarLevel);
-            assert_eq!(refusals(&sent), [Message::Refused { id: 2, reason }]);
-            assert_eq!(position_packets(&sent)[0].relatives, 0);
-            assert_eq!(guest(game).position, [0.5, 65.0, 8.25]);
+            assert_eq!(refusals(&sent), []);
+            assert_eq!(guest(game).dimension, "minecraft:the_nether");
         });
     }
 

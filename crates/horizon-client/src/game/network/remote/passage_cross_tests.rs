@@ -76,6 +76,8 @@ fn scene(game: &mut crate::game::Game<'_>, at: [f64; 3]) -> (ConnReader, ConnWri
         height: 3.0,
         destination: [24.5, 65.5, 8.5],
         turn: 1,
+        scale: 1.0,
+        level: None,
     };
     assert!(
         game.remote_passage_sync(&encode(&Message::Add(vec![doorway])).unwrap())
