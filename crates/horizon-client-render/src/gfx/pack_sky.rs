@@ -94,9 +94,9 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         declarations,
         body,
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
         // Tested at the far plane: the sky shows only where nothing else drew, and it writes no
         // depth. Its fragments read their own depth, as in Iris.
@@ -108,6 +108,8 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         paged_maps: false,
         water_mask: false,
         water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -126,10 +128,10 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
              hz_Normal = vec3(0.0, 0.0, 1.0);\n"
             .into(),
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaUV0".into(), "hz_v_uv".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_v_uv"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
         after: String::new(),
         alpha_test: None,
@@ -139,6 +141,8 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
         paged_maps: false,
         water_mask: false,
         water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 

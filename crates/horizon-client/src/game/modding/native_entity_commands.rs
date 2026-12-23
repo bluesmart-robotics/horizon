@@ -107,6 +107,7 @@ impl Game<'_> {
                     level: None,
                     block: None,
                     cart: None,
+                    block_name: None,
                 };
                 self.run_command_from(source, line, permission)
             }
@@ -375,9 +376,7 @@ mod tests {
                             continue;
                         };
                         let translate = match chat.content.get("translate") {
-                            Some(horizon_core::nbt::Tag::String(value)) => {
-                                value.to_string_lossy()
-                            }
+                            Some(horizon_core::nbt::Tag::String(value)) => value.to_string_lossy(),
                             _ => String::new(),
                         };
                         chats.push((

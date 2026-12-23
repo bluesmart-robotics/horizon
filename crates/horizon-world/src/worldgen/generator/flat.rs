@@ -1,6 +1,7 @@
 //! A superflat world (`FlatLevelSource`): its layers where the noise terrain would be, moved out
 //! of `generator.rs` unchanged.
 use super::*;
+use crate::worldgen::structure::mod_candidates;
 
 /// `FlatLevelGeneratorSettings.getLayers` as `FlatLevelSource` reads them: the states from the
 /// level's minimum Y up, with the layers `adjustGenerationSettings` replaced by `null`
@@ -21,6 +22,8 @@ pub struct FlatSettings {
     pub biome: String,
     /// `structure_overrides`: the structure sets that may generate (all of them when `None`).
     pub structure_overrides: Option<Vec<String>>,
+    /// Optional `horizon:structure_candidates` from the level stem's generator.
+    pub structure_candidates: Option<Value>,
     /// `features`: the biome's own placed features decorate the world.
     pub features: bool,
     /// `lakes`: the lava lakes (`createLakesList`) take the biome's lakes step.
@@ -30,21 +33,23 @@ pub struct FlatSettings {
 const Y_SIZE: i32 = 4064;
 
 impl OverworldGenerator {
-    /// A superflat overworld (`FlatLevelSource`): the layers where the terrain would be, a
-    /// fixed biome, and the structure sets `structure_overrides` allows (every one when it
-    /// names none) generating on the flat ground, with or without structures.
+    /// A superflat overworld of dimension type `level_type` (`FlatLevelSource`): the layers
+    /// where the terrain would be, a fixed biome, and the structure sets `structure_overrides`
+    /// allows (every one when it names none) generating on the flat ground, with or without
+    /// structures.
     pub fn flat(
         data: Arc<GeneratorData>,
         seed: i64,
         flat: &FlatSettings,
         structures: bool,
+        level_type: &Value,
     ) -> Result<Self, GeneratorError> {
         Self::flat_of_type(
             data,
             seed,
             flat,
             structures,
-            &Value::from("minecraft:overworld"),
+            level_type,
             None,
             "minecraft:overworld",
         )
@@ -58,7 +63,9 @@ impl OverworldGenerator {
         stem: &Value,
         with_structures: bool,
     ) -> Result<Self, GeneratorError> {
-        let flat = Self::flat_settings_of(&stem["generator"]["settings"])?;
+        let generator = &stem["generator"];
+        let mut flat = Self::flat_settings_of(&generator["settings"])?;
+        flat.structure_candidates = generator.get(mod_candidates::FIELD).cloned();
         let sea_level = overrides::mod_dimensions()
             .iter()
             .find(|d| d.id == dimension)
@@ -143,6 +150,7 @@ impl OverworldGenerator {
                 .as_str()
                 .map_or_else(|| "minecraft:plains".to_owned(), id),
             structure_overrides,
+            structure_candidates: None,
             features: settings["features"].as_bool().unwrap_or(false),
             lakes: settings["lakes"].as_bool().unwrap_or(false),
         })
@@ -176,9 +184,8 @@ impl OverworldGenerator {
         dimension: &str,
     ) -> Result<Pipeline<XoroshiroRandom>, GeneratorError> {
         let registry = data.registry;
-        let (level_min_y, level_height) =
-            overrides::LevelHeight::of_type(level_type, &data.dimension_types)
-                .map_or((-64, 384), |h| (h.min_y, h.height));
+        let height = super::checked_height(&data.dimension_types, level_type)?;
+        let (level_min_y, level_height) = (height.min_y, height.height);
         // The overworld's own noise settings give the level its sea level and the rest of
         // the generator its data; no noise is ever sampled.
         let mut settings_json: Value = serde_json::from_str(
@@ -208,12 +215,15 @@ impl OverworldGenerator {
         } else {
             "minecraft:plains"
         };
-        let generator = serde_json::json!({
-            "type": "minecraft:noise",
+        let mut generator = serde_json::json!({
+            "type": "minecraft:flat",
             "settings": "minecraft:overworld",
             "biome_source": { "type": "minecraft:fixed", "biome": biome },
             "structure_overrides": flat.structure_overrides,
         });
+        if let Some(selectors) = &flat.structure_candidates {
+            generator[mod_candidates::FIELD] = selectors.clone();
+        }
         let mut pipeline = Pipeline::new(
             data.clone(),
             seed,
@@ -224,7 +234,8 @@ impl OverworldGenerator {
             Some((level_min_y, level_height)),
             None,
         )?
-        .with_dimension(Some(dimension));
+        .with_dimension(Some(dimension))
+        .with_structure_candidates(Some(dimension), &generator)?;
         let mut states = Vec::new();
         let mut null = Vec::new();
         for (block, height) in &flat.layers {
@@ -308,6 +319,7 @@ mod tests {
             ],
             biome: "minecraft:plains".into(),
             structure_overrides: None,
+            structure_candidates: None,
             features: false,
             lakes: false,
         };

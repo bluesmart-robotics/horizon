@@ -5,7 +5,7 @@
 
 use super::permission_gate::{self, NodeGate};
 use super::{
-    CommandArguments, Game, command_arguments, command_tree_accepting, register_dispatcher,
+    BaseTree, CommandArguments, Game, command_arguments, command_tree_for, register_dispatcher,
 };
 use serde_json::Value;
 use std::{
@@ -177,6 +177,9 @@ impl Game<'_> {
                 sink.policy().quarantine,
             );
         }
+        if let Some(level) = hub.and_then(|hub| hub.anticheat_command_level()) {
+            crate::game::commands::anticheat::register(&mut vanilla, level);
+        }
         let is_vanilla = |name: &str| {
             hub.is_some_and(|hub| hub.vanilla_command(name)) || vanilla.find(name).is_some()
         };
@@ -197,9 +200,18 @@ impl Game<'_> {
         for p in gate_problems {
             log::warn!("Horizon: a native mod's command was left out: {p}");
         }
-        let (tree, levels, problems, rejected) = command_tree_accepting(
+        let provenance_on = self.provenance_on();
+        let anticheat_on = hub.is_some_and(|hub| hub.anticheat_command_level().is_some());
+        let reserved = |name: &str| {
+            (name == "antidupe" && provenance_on) || (name == "anticheat" && anticheat_on)
+        };
+        let (tree, levels, problems, rejected) = command_tree_for(
             &usages,
-            |name| !taken.contains_key(name) && is_vanilla(name),
+            BaseTree::Merged {
+                dispatcher: &vanilla,
+                taken: &taken,
+                reserved: &reserved,
+            },
             &arguments,
         );
         for p in problems {
@@ -280,6 +292,16 @@ impl Game<'_> {
 
     /// Restore mod nodes after vanilla rebuilds the session's command tree.
     pub(in crate::game) fn restore_native_commands(&mut self) {
+        if let Some(level) = self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.anticheat_command_level())
+        {
+            crate::game::commands::anticheat::register(
+                Arc::make_mut(&mut self.ui.dispatcher.0),
+                level,
+            );
+        }
         if let Some(sink) = self.lan.as_ref().and_then(|host| host.hub.provenance()) {
             crate::game::commands::provenance::register(
                 Arc::make_mut(&mut self.ui.dispatcher.0),

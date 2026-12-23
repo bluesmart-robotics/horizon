@@ -142,6 +142,21 @@ impl TakenColumns {
 }
 
 impl LodTracker {
+    /// Whether removed or replaced tiles are still fading out before
+    /// `upload_lods` drops them (`dying` or `previous`).
+    pub(super) fn has_fading(&self) -> bool {
+        !self.dying.is_empty() || !self.previous.is_empty()
+    }
+
+    /// Gives back the capacity a larger far view grew the sets to but the
+    /// tiles that left no longer use (`Renderer::release_settled_memory`,
+    /// #19332).
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.dying.shrink_to_fit();
+        self.previous.shrink_to_fit();
+        self.unshown.shrink_to_fit();
+    }
+
     pub(super) fn clear(&mut self) {
         self.dying.clear();
         self.previous.clear();
@@ -409,8 +424,22 @@ pub(super) fn instance(origin: [f32; 3], fade: u32) -> [f32; 4] {
     ]
 }
 
+/// Orders the far tiles' water draws `(distance, instance, ..)`, given nearest first (instances
+/// ascending): back to front, replaced tiles' after all the others.
+pub(super) fn water_order<A, B>(
+    draws: &mut [(u64, usize, A, B)],
+    replaced: impl Fn(usize) -> bool,
+) {
+    draws.reverse();
+    if draws.iter().any(|&(_, instance, ..)| replaced(instance)) {
+        draws.sort_by_key(|&(_, instance, ..)| replaced(instance));
+    }
+}
+
 pub(super) struct Visible {
     pub key: TileKey,
+    /// Its place in `Renderer::lods`, to read it again this frame.
+    pub at: cells::At,
     pub distance: u64,
     pub origin: [f32; 3],
     pub fade: u32,
@@ -480,6 +509,7 @@ impl<M> Tile<M> {
         };
         Some(Visible {
             key,
+            at: Default::default(),
             distance,
             origin: origin.as_vec3().to_array(),
             fade,
@@ -512,6 +542,7 @@ impl<M> Tile<M> {
         }
         Some(Visible {
             key,
+            at: Default::default(),
             distance: 0,
             origin: origin.as_vec3().to_array(),
             fade,
@@ -651,6 +682,14 @@ impl Renderer {
             .add(meshes, removed, cutout);
     }
 
+    /// Whether queued tile meshes (and the removals joining them) are still
+    /// waiting for `upload_lods`, or removed/replaced tiles or retiring
+    /// sections are still fading out before they are dropped: a settled
+    /// memory release should wait for them too.
+    pub fn lod_batch_pending(&self) -> bool {
+        self.lod_pending.is_some() || self.lod_tracker.has_fading() || !self.lod_leaving.is_empty()
+    }
+
     /// Uploads queued tile meshes for about `budget` (at least one), then,
     /// once all are in, fades them in over the tiles they replace.
     pub fn upload_lods(&mut self, budget: Duration) {
@@ -744,6 +783,23 @@ mod tests {
     use super::*;
     use crate::mesher::TerrainVertex;
 
+    /// Far water blends back to front, and a replaced tile's after every current one's.
+    #[test]
+    fn far_water_goes_back_to_front_with_replaced_tiles_last() {
+        let order = |replaced: &[usize]| {
+            let mut draws = [
+                (10, 4, (), ()),
+                (20, 5, (), ()),
+                (20, 6, (), ()),
+                (30, 7, (), ()),
+            ];
+            water_order(&mut draws, |instance| replaced.contains(&instance));
+            draws.map(|(_, instance, ..)| instance)
+        };
+        assert_eq!(order(&[]), [7, 6, 5, 4]);
+        assert_eq!(order(&[7, 5]), [6, 4, 7, 5]);
+    }
+
     #[test]
     fn tiles_fade_in_on_their_own_grid() {
         let start = Instant::now();
@@ -818,13 +874,10 @@ mod tests {
         let bounds = Bounds::mesh(&mesh).unwrap();
         assert_eq!(bounds.min, Vec3::new(0.0, -64.0, 0.0));
         assert_eq!(bounds.max, Vec3::new(1024.0, 120.0, 1024.0));
-        let view = Frustum {
-            planes: super::super::frustum(
-                super::super::world_projection(70.0, 16.0 / 9.0, 8192.0)
-                    * crate::camera::view_matrix(0.0, 0.0),
-            ),
-            warp: None,
-        };
+        let view = Frustum::new(super::super::frustum(
+            super::super::world_projection(70.0, 16.0 / 9.0, 8192.0)
+                * crate::camera::view_matrix(0.0, 0.0),
+        ));
         // The tile origin is far behind, but its far edge reaches the camera.
         // Negative world origins therefore remain visible.
         assert!(
@@ -902,6 +955,101 @@ mod tests {
         }
     }
 
+    /// The settled release (`Renderer::release_settled_memory`, #19332): tiles
+    /// that left give their maps' room back, tiles that stay stay findable.
+    #[test]
+    fn shrink_gives_back_the_capacity_tiles_that_left_grew() {
+        let start = Instant::now();
+        let mut lods = Tiles::default();
+        for i in 0..2000u32 {
+            lods.insert(
+                TileKey {
+                    x: i as i32,
+                    z: 0,
+                    level: 0,
+                },
+                whole_tile(i, Some(start)),
+            );
+            lods.insert(
+                TileKey {
+                    x: i as i32,
+                    z: 0,
+                    level: 4,
+                },
+                whole_tile(i, Some(start)),
+            );
+        }
+        for i in 1..2000i32 {
+            lods.remove(&TileKey {
+                x: i,
+                z: 0,
+                level: 0,
+            });
+            lods.remove(&TileKey {
+                x: i,
+                z: 0,
+                level: 4,
+            });
+        }
+        let cleared = lods.heap_bytes();
+        lods.shrink_to_fit();
+        let shrunk = lods.heap_bytes();
+        assert!(
+            shrunk * 4 < cleared,
+            "removing tiles keeps the maps' capacity ({cleared}), shrinking gives it back ({shrunk})"
+        );
+        assert!(
+            lods.get(&TileKey {
+                x: 0,
+                z: 0,
+                level: 0
+            })
+            .is_some()
+        );
+        assert!(
+            lods.get(&TileKey {
+                x: 0,
+                z: 0,
+                level: 4
+            })
+            .is_some()
+        );
+        assert!(
+            lods.get(&TileKey {
+                x: 1,
+                z: 0,
+                level: 0
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn tracker_shrink_gives_back_the_capacity_tiles_that_left_grew() {
+        let mut tracker = LodTracker::default();
+        for i in 0..1000i32 {
+            tracker.mark_dying(TileKey {
+                x: i,
+                z: 0,
+                level: 0,
+            });
+        }
+        for i in 1..1000i32 {
+            tracker.remove(&TileKey {
+                x: i,
+                z: 0,
+                level: 0,
+            });
+        }
+        let peak = tracker.dying.capacity();
+        tracker.shrink_to_fit();
+        assert!(
+            tracker.dying.capacity() < peak,
+            "removing tiles keeps the sets' capacity ({peak}), shrinking gives it back"
+        );
+        assert_eq!(tracker.dying.len(), 1, "the tile that stayed stays tracked");
+    }
+
     #[test]
     fn cell_walk_matches_individual_mesh_tests_through_replacement_and_removal() {
         let start = Instant::now();
@@ -962,6 +1110,9 @@ mod tests {
                 .map(|v| (v.distance, v.key, v.origin, v.fade, v.old))
                 .collect();
             assert_eq!(got, expected);
+            for v in &actual {
+                assert!(std::ptr::eq(lods.listed(v), lods.get(&v.key).unwrap()));
+            }
             actual.into_iter().map(|v| v.key).collect::<Vec<_>>()
         };
         // Exactly touching the replacement; then only the stand-in touches:
@@ -1313,5 +1464,42 @@ mod tests {
             None,
             &current,
         ));
+    }
+
+    #[test]
+    fn tracker_reports_fading_until_dying_and_previous_drain() {
+        let mut lods: Tiles<u32> = Tiles::default();
+        let mut tracker = LodTracker::default();
+        let key = TileKey {
+            x: 1,
+            z: 2,
+            level: 1,
+        };
+        let t0 = Instant::now();
+        let empty = FxHashSet::default();
+        assert!(!tracker.has_fading());
+
+        let mut tile = whole_tile(1, Some(t0));
+        tile.previous = Some(Box::new(StandIn {
+            mesh: 0,
+            bounds: tile.bounds,
+            since: Some(t0),
+        }));
+        lods.insert(key, tile);
+        tracker.record_uploaded(key, true, true);
+        assert!(tracker.has_fading(), "previous mesh is still fading");
+
+        let expired = tracker.expire_previous(&mut lods, t0 + FADE);
+        assert_eq!(expired, [0]);
+        assert!(!tracker.has_fading());
+
+        tracker.finish_batch(&mut lods, [key].into_iter().collect(), None, &empty, t0);
+        assert!(tracker.has_fading(), "removed tile is still dying");
+
+        for faded in tracker.collect_faded(&lods, t0 + FADE) {
+            tracker.remove(&faded);
+            lods.remove(&faded);
+        }
+        assert!(!tracker.has_fading());
     }
 }

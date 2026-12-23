@@ -4,6 +4,7 @@ pub mod agents;
 pub mod backend;
 pub mod browser;
 pub mod build_import;
+pub mod cli_path;
 pub mod data_location;
 pub mod datapacks;
 pub mod desktop;
@@ -21,6 +22,7 @@ pub mod game_log;
 pub mod game_shader_api;
 pub mod github_mods;
 pub mod heads;
+pub mod held_update;
 pub mod i18n;
 pub mod import;
 #[cfg(windows)]
@@ -81,5 +83,7 @@ pub mod cache_cleanup;
 
 pub mod bug_report;
 
+#[cfg(test)]
+mod test_lock;
 #[cfg(test)]
 mod test_support;

@@ -40,7 +40,7 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
     };
 
     let (jar_v1, jar_v1_bytes) = make_jar("orig_one", "1.0", b"original-v1");
-    let (jar_v2, _) = make_jar("orig_two", "2.0", b"original-v2");
+    let (jar_v2, jar_v2_bytes) = make_jar("orig_two", "2.0", b"original-v2");
     let (hmod_v1, sha_v1, size_v1) = make_hmod("0.1.0", &jar_v1);
     let (hmod_v2, sha_v2, size_v2) = make_hmod("0.2.0", &jar_v2);
 
@@ -72,9 +72,12 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
 
     // 1. Fresh install fetches listed jar before saving the entry.
     let entry = install_version_with_jars(
-        (&index, &Files::LOCAL),
-        p,
-        v1_ref,
+        Install {
+            index: &index,
+            files: &Files::LOCAL,
+            project: p,
+            version: v1_ref,
+        },
         &home,
         |_| Ok(Some(true)),
         &|_, _| {},
@@ -93,6 +96,7 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
                 |_, _, _, dest| fs::write(dest, &jar_v1_bytes).map_err(|e| e.to_string()),
             )
         },
+        false,
     )
     .unwrap();
     assert_eq!(entry.version, "0.1.0");
@@ -103,9 +107,12 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
     // 2. Same-version shortcut fetches missing cached jar and aborts clearly on failure.
     fs::remove_file(&jar_v1_path).unwrap();
     let err = install_version_with_jars(
-        (&index, &Files::LOCAL),
-        p,
-        v1_ref,
+        Install {
+            index: &index,
+            files: &Files::LOCAL,
+            project: p,
+            version: v1_ref,
+        },
         &home,
         |_| Ok(Some(true)),
         &|_, _| {},
@@ -119,15 +126,19 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
                 |_, _, _, _| panic!("must not download when lookup misses"),
             )
         },
+        false,
     )
     .unwrap_err();
     assert!(err.contains("orig_one"), "{err}");
     assert!(err.contains(&jar_v1_path.display().to_string()), "{err}");
 
     install_version_with_jars(
-        (&index, &Files::LOCAL),
-        p,
-        v1_ref,
+        Install {
+            index: &index,
+            files: &Files::LOCAL,
+            project: p,
+            version: v1_ref,
+        },
         &home,
         |_| Ok(Some(true)),
         &|_, _| {},
@@ -146,6 +157,7 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
                 |_, _, _, dest| fs::write(dest, &jar_v1_bytes).map_err(|e| e.to_string()),
             )
         },
+        false,
     )
     .unwrap();
     assert!(jar_v1_path.is_file());
@@ -153,9 +165,12 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
     // 3. Failed jar fetch during update aborts with jar + cache path and leaves v1 untouched.
     let jar_v2_path = jar_v2.cache_path(&home.join("jars"));
     let err = install_version_with_jars(
-        (&index, &Files::LOCAL),
-        p,
-        v2_ref,
+        Install {
+            index: &index,
+            files: &Files::LOCAL,
+            project: p,
+            version: v2_ref,
+        },
         &home,
         |_| Ok(Some(true)),
         &|_, _| {},
@@ -174,6 +189,7 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
                 |_, _, _, _| Err("network down".into()),
             )
         },
+        false,
     )
     .unwrap_err();
     assert!(err.contains("orig_two"), "{err}");
@@ -184,4 +200,49 @@ fn registry_install_and_update_fetch_listed_jars_and_leave_old_entry_untouched_o
     assert_eq!(fs::read(home.join(&entry.file)).unwrap(), mod_v1_bytes);
     assert!(jar_v1_path.is_file());
     assert!(!jar_v2_path.exists());
+
+    // 4. Commit guard runs after jar fetch so external locks are not held across jar downloads.
+    let order = std::cell::RefCell::new(Vec::new());
+    let err = install_version_with_jars_and_commit(
+        Install {
+            index: &index,
+            files: &Files::LOCAL,
+            project: p,
+            version: v2_ref,
+        },
+        &home,
+        |_| {
+            order.borrow_mut().push("guard");
+            Ok(Some(true))
+        },
+        || {
+            order.borrow_mut().push("before_publish");
+            Err("pin changed during jar fetch".into())
+        },
+        &|_, _| {},
+        |cache_home, reqs| {
+            order.borrow_mut().push("prepare_jars");
+            crate::jars::prepare_with(
+                cache_home,
+                reqs,
+                &BTreeSet::new(),
+                crate::jars::Permission::Allow,
+                |missing| {
+                    Ok(missing
+                        .iter()
+                        .map(|j| (j.sha512().to_owned(), "fake://jar".into()))
+                        .collect())
+                },
+                |_, _, _, dest| fs::write(dest, &jar_v2_bytes).map_err(|e| e.to_string()),
+            )
+        },
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(*order.borrow(), ["guard", "prepare_jars", "before_publish"]);
+    assert!(err.contains("pin changed"), "{err}");
+    let after = installed::Installed::load(&home).unwrap();
+    assert_eq!(after.entries.len(), 1);
+    assert_eq!(after.entries[0], entry);
+    assert_eq!(fs::read(home.join(&entry.file)).unwrap(), mod_v1_bytes);
 }

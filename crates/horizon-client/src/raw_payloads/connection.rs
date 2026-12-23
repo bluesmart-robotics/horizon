@@ -1,6 +1,6 @@
 //! Connection epochs and main-executor barriers, independent of gameplay ownership.
 mod payload_queue;
-pub(super) use payload_queue::PayloadTurn;
+pub(super) use payload_queue::{PayloadTurn, Waiting};
 #[cfg(test)]
 mod tests;
 use super::{Local, Peer, Side};
@@ -38,6 +38,14 @@ impl Epoch {
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+    /// Resolve local authority, phase, direction and peer support for this epoch.
+    pub fn can_send(&self, id: &mod_api::PayloadId) -> Result<(), PayloadSendError> {
+        self.peer.can_send(self.phase, id)
+    }
+    /// Whether this epoch's peer negotiated sending on `id` in the current phase and direction.
+    pub fn sends(&self, id: &str) -> bool {
+        self.active() && self.peer.send_refusal(self.phase, id).is_none()
     }
     /// True the first time an engine send to this epoch is refused, so its refusal is
     /// logged once per connection incarnation.

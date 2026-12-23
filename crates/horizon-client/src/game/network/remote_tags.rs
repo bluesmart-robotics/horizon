@@ -31,6 +31,20 @@ impl Game<'_> {
                     r.banners = banners;
                 }
             }
+            if tags
+                .registries
+                .iter()
+                .any(|r| r.registry == "minecraft:painting_variant")
+                && let Some(r) = self.remote.as_ref()
+            {
+                let painting_variants = super::paintings::PaintingVariants::from_synced(
+                    &r.registries,
+                    &self.painting_variants,
+                );
+                if let Some(r) = self.remote.as_mut() {
+                    r.painting_variants = painting_variants;
+                }
+            }
             self.set_server_items(items);
         }
         self.refresh_server_stonecutting();
@@ -43,6 +57,7 @@ impl Game<'_> {
     /// enchant answers only after the tags, rebound parts and tag listeners are published.
     pub(super) fn install_remote_tags(&mut self) {
         if mod_api::__private::mods().is_empty() {
+            self.resolve_enchantment_answers();
             self.resolve_enchant_particles();
             return;
         }
@@ -51,8 +66,13 @@ impl Game<'_> {
         };
         if r.registries.tags.is_empty() {
             r.tags = None;
+            r.has_item_tags = false;
+            self.refresh_recipe_property_context();
+            self.resolve_enchantment_answers();
+            self.resolve_enchant_particles();
             return;
         }
+        let has_item_tags = r.registries.tags.contains_key("minecraft:item");
         let names = SyncedNames {
             builtin: &r.builtin,
             dynamic: &r.registries,
@@ -65,6 +85,40 @@ impl Game<'_> {
             let members = |ids: &[i32]| ids.iter().filter_map(|&id| names.name(key, id)).collect();
             let tags = tags.iter().map(|(tag, ids)| (tag.clone(), members(ids)));
             items.set_tags(registry, tags.collect());
+        }
+        items.entity_type_tags_available = r.registries.tags.contains_key("minecraft:entity_type");
+        items.block_entity_type_tags_available = r
+            .registries
+            .tags
+            .contains_key("minecraft:block_entity_type");
+        for (key, target, order) in [
+            (
+                "minecraft:entity_type",
+                &mut items.entity_type_tags,
+                &mut items.entity_type_tag_order,
+            ),
+            (
+                "minecraft:block_entity_type",
+                &mut items.block_entity_type_tags,
+                &mut items.block_entity_type_tag_order,
+            ),
+        ] {
+            let Some(tags) = r.registries.tags.get(key) else {
+                continue;
+            };
+            let mut ordered = std::collections::HashMap::new();
+            for (tag, ids) in tags {
+                let members: Vec<String> =
+                    ids.iter().filter_map(|&id| names.name(key, id)).collect();
+                ordered.insert(tag.clone(), members);
+            }
+            *target = Arc::new(
+                ordered
+                    .iter()
+                    .map(|(tag, members)| (tag.clone(), members.iter().cloned().collect()))
+                    .collect(),
+            );
+            *order = ordered;
         }
         if let Some(entries) = r.registries.registries.get("minecraft:damage_type") {
             let ids = entries.iter().map(|(name, _)| name.clone()).collect();
@@ -101,10 +155,13 @@ impl Game<'_> {
         self.install_parts(parts);
         if let Some(r) = self.remote.as_mut() {
             r.tags = Some(items);
+            r.has_item_tags = has_item_tags;
         }
+        self.refresh_recipe_property_context();
         self.announce_data_bound(mod_api::TagsUpdateCause::ClientPacketReceived {
             integrated_server: self.integrated.is_some(),
         });
+        self.resolve_enchantment_answers();
         self.resolve_enchant_particles();
     }
 }
@@ -131,6 +188,8 @@ mod tests {
         dirt_in_block_tag: Option<bool>,
         stick_in_item_tag: Option<bool>,
         lava_in_fluid_tag: Option<bool>,
+        entity_type_tags: Option<Vec<String>>,
+        block_entity_type_tags: Option<Vec<String>>,
     }
 
     struct Probe(Arc<Mutex<Vec<Seen>>>);
@@ -145,6 +204,13 @@ mod tests {
             let key = |tag| tags.key(&Identifier::parse(tag).unwrap()).unwrap();
             let stick = host.item_key(&Identifier::parse("minecraft:stick").unwrap());
             let items = tags.items(key("test:items"));
+            let listed = |keys: Option<Vec<mod_api::TagKey>>| {
+                keys.map(|keys| {
+                    keys.into_iter()
+                        .map(|key| tags.name(key).unwrap().to_string())
+                        .collect()
+                })
+            };
             self.0.lock().unwrap().push(Seen {
                 cause: event.cause,
                 items: items.map(|keys| keys.into_iter().map(|key| key.id(host)).collect()),
@@ -153,6 +219,8 @@ mod tests {
                 dirt_in_block_tag: host.block_in_tag(block_key("minecraft:dirt"), "test:blocks"),
                 stick_in_item_tag: tags.is_in_tag(stick.unwrap(), key("test:items")),
                 lava_in_fluid_tag: host.fluid_in_tag("minecraft:lava", "test:fluids"),
+                entity_type_tags: listed(tags.entity_type_tags("minecraft:zombie")),
+                block_entity_type_tags: listed(tags.block_entity_type_tags("minecraft:furnace")),
             });
         }
     }
@@ -187,10 +255,8 @@ mod tests {
             spawn: play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -228,12 +294,38 @@ mod tests {
                         ),
                         ("minecraft:item", "test:items", &["minecraft:stick"]),
                         ("minecraft:fluid", "test:fluids", &["minecraft:lava"]),
+                        (
+                            "minecraft:entity_type",
+                            "test:undead",
+                            &["minecraft:zombie"],
+                        ),
+                        (
+                            "minecraft:block_entity_type",
+                            "test:machines",
+                            &["minecraft:furnace"],
+                        ),
                     ],
                 ));
                 assert!(seen.lock().unwrap().is_empty());
                 assert!(game.native_tag_items().is_none());
 
                 game.handle_packet(login()).unwrap();
+                // The parser answers only in a world, which the client is in once it has a player.
+                game.player = Some(
+                    crate::game::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                    )
+                    .unwrap(),
+                );
+                let coolant = game
+                    .recipe_fluid_ingredient(r##""#test:fluids""##)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    coolant.fluids(),
+                    [mod_api::__private::fluid_key("minecraft:lava").unwrap()]
+                );
                 let received = TagsUpdateCause::ClientPacketReceived {
                     integrated_server: false,
                 };
@@ -247,6 +339,8 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(true),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }]
                 );
 
@@ -271,6 +365,8 @@ mod tests {
                         dirt_in_block_tag: Some(true),
                         stick_in_item_tag: Some(false),
                         lava_in_fluid_tag: Some(true),
+                        entity_type_tags: names(&["test:undead"]),
+                        block_entity_type_tags: names(&["test:machines"]),
                     }
                 );
             });
@@ -395,7 +491,7 @@ mod tests {
                     anim::setup(mob, &anim::state(mob, 0.0), &mut poses, &Default::default());
                     poses.get("left_arm")[3]
                 };
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
 
                 // Replacing the tag changes an already equipped stack's pose.
@@ -408,12 +504,12 @@ mod tests {
                     )],
                 )))
                 .unwrap();
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
                 game.mobs[i]
                     .extra
                     .set_slot_id(OFFHAND, Some("minecraft:emerald".into()));
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), -0.9);
                 game.mobs[i].extra.set_slot_stack(
                     OFFHAND,
@@ -422,7 +518,7 @@ mod tests {
                         0,
                     )),
                 );
-                game.tick_remote_arm_poses();
+                game.extract_remote_arm_poses();
                 assert_eq!(arm(&game.mobs[i]), 0.0);
             });
         });

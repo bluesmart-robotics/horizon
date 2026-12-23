@@ -3,6 +3,7 @@ use super::*;
 impl Game<'_> {
     /// Draws the open station or brewing stand screen; false when none is open.
     pub(in crate::game) fn draw_station(&mut self, batch: &mut HudBatch) -> bool {
+        let cursor = self.cursor.pixel();
         if self
             .station
             .as_ref()
@@ -40,7 +41,7 @@ impl Game<'_> {
             }
         }
         let (ox, oy) = self.inventory_origin(batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (cursor.0 - ox, cursor.1 - oy);
         let mut tooltip: Option<Vec<(horizon_client::text::Text, u32)>> = None;
         let mut anvil_name = false;
         // Keep item tooltips as stacks until drawing: text alone loses the
@@ -469,7 +470,7 @@ impl Game<'_> {
                             );
                         }
                     }
-                    if s.inputs.iter().all(Option::is_some) && s.result.is_none() {
+                    if s.smithing_error {
                         batch.sprite(
                             atlas,
                             "gui/sprites/container/smithing/error",
@@ -603,11 +604,15 @@ impl Game<'_> {
             let Some((sx, sy)) = self.slot_position_any(i) else {
                 continue;
             };
+            horizon_client::widgets::target_as(
+                [ox + sx, oy + sy, 16.0, 16.0],
+                horizon_client::widgets::Kind::Slot,
+            );
             let stack = self.slot_mut(i).clone();
             self.draw_slot_item(batch, drag.as_ref(), i, &stack, ox + sx, oy + sy);
         }
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
-        if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1)
+        if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1)
             && tooltip.is_none()
             && tooltip_stack.is_none()
             && let Some(stack) = self.slot_mut(slot).clone()
@@ -620,12 +625,12 @@ impl Game<'_> {
         if self.carried.is_some() {
             self.draw_carried(batch);
             if let Some(stack) = tooltip_stack.filter(|s| self.tooltip_with_carried(s)) {
-                self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+                self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
             }
         } else if let Some(stack) = tooltip_stack {
-            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         } else if let Some(lines) = tooltip {
-            self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
+            self.draw_tooltip_lines(batch, &lines, cursor.0, cursor.1);
         }
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);

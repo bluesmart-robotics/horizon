@@ -334,6 +334,51 @@ fn rotation(yaw: f32) -> S {
     })
 }
 
+/// #24560: a held drop key sends several drops a tick, and they all come
+/// before the move the client sends for that tick. Every one of them is handed
+/// to the game in the same tick, as vanilla handles every packet of the tick in
+/// order; only the move waits for the next one.
+#[test]
+fn every_drop_before_a_move_is_handled_in_its_tick() {
+    let (mut hub, _out) = hub_with_a_guest();
+    hub.guests.update(0, |g| g.load_timeout = 0);
+    let toss = || {
+        S::PlayerAction(play::PlayerAction {
+            action: 5,
+            pos: [0; 3],
+            direction: 0,
+            sequence: 0,
+        })
+    };
+    for _ in 0..3 {
+        publish_packet(&hub, toss());
+    }
+    publish_packet(&hub, rotation(10.0));
+    with_input_context(|ctx| {
+        drop(hub.poll(ctx));
+        let handled: Vec<S> = hub
+            .drain_packets(ctx)
+            .into_iter()
+            .filter_map(|event| match event {
+                HostEvent::Packet(_, packet) => Some(*packet),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            handled
+                .iter()
+                .filter(|p| matches!(p, S::PlayerAction(a) if a.action == 5))
+                .count(),
+            3,
+            "every drop before the move was handed over: {handled:?}"
+        );
+        assert_eq!(hub.guests[0].yaw, 0.0, "the move waits for the next tick");
+        drop(hub.poll(ctx));
+        drop(hub.drain_packets(ctx));
+        assert_eq!(hub.guests[0].yaw, 10.0, "the move runs in the next tick");
+    });
+}
+
 #[test]
 fn raw_boundary_orders_earlier_actions_callback_effect_and_later_movement() {
     crate::raw_payloads::test_support::with_peer(|transport| {
@@ -682,8 +727,8 @@ fn busy_raw_root_does_not_block_another_connections_same_pass() {
             assert_eq!(hub.guests[1].yaw, 60.0);
             assert_ne!(hub.guests[0].yaw, 30.0);
             assert!(!hub.packets_paused());
-            assert!(hub.payload_deferred());
-            let retry = hub.poll(ctx);
+            drop(hub.poll(ctx));
+            let retry = hub.drain_packets(ctx);
             assert_eq!(
                 retry
                     .iter()
@@ -691,7 +736,6 @@ fn busy_raw_root_does_not_block_another_connections_same_pass() {
                     .count(),
                 1
             );
-            hub.finish_raw_payload(Some(hub.guests[0].conn));
             drop(retry);
             drop(hub.drain_packets(ctx));
             assert_eq!(hub.guests[0].yaw, 30.0);
@@ -717,15 +761,15 @@ fn busy_raw_root_keeps_the_head_and_yields_until_the_next_receiving_turn() {
             let first = first.unwrap();
             let credit = Arc::downgrade(&first.incoming.lease);
             hub.defer_raw_payload(first);
-            assert!(hub.payload_deferred());
             assert!(
                 hub.drain_packets(ctx).is_empty(),
                 "Busy must yield, not spin the frozen pass"
             );
             assert_ne!(hub.guests[0].yaw, 30.0);
             assert!(credit.upgrade().is_some());
+            drop(hub.poll(ctx));
             let retried: Vec<_> = hub
-                .poll(ctx)
+                .drain_packets(ctx)
                 .into_iter()
                 .filter_map(|event| {
                     if let HostEvent::RawPayload(delivery) = event {
@@ -740,12 +784,11 @@ fn busy_raw_root_keeps_the_head_and_yields_until_the_next_receiving_turn() {
                 panic!("expected original payload")
             };
             assert_eq!(bytes.0, [1]);
-            assert!(
-                hub.drain_packets(ctx).is_empty(),
+            assert_ne!(
+                hub.guests[0].yaw, 30.0,
                 "later movement waits for the retried root to finish"
             );
             drop(retried);
-            hub.finish_raw_payload(Some(hub.guests[0].conn));
             let next: Vec<_> = hub
                 .drain_packets(ctx)
                 .into_iter()
@@ -775,12 +818,14 @@ fn a_players_anticheat_state_follows_them_across_hubs() {
     use horizon_anticheat::Check;
     let (mut hub, _out) = hub_with_a_guest();
     hub.set_anticheat(horizon_anticheat::Config::default());
+    hub.anticheat.as_mut().unwrap().set_test_clock_ms(5_000.0);
     let config = hub.anticheat.as_ref().unwrap().config.clone();
     let mut first = hub.region_shell();
     first.copy_region_settings(&hub);
     first.guests.push(hub.guests.remove(0));
+    let now = first.anticheat.as_ref().unwrap().now_ms(0);
     first.guests.update(0, |g| {
-        g.anticheat.flag(&config, Check::Ground, 3.0, 100);
+        g.anticheat.flag_at(&config, Check::Ground, 3.0, now);
         g.anticheat.timer.ms = 123.0;
     });
     // Handed to the hub of another region.
@@ -789,7 +834,9 @@ fn a_players_anticheat_state_follows_them_across_hubs() {
     let guest = first.guests.take_rows().pop().unwrap();
     second.guests.push(guest);
     let g = &second.guests[0];
-    assert!(g.anticheat.vl(&config, Check::Ground, 100) >= 2.9);
+    let now = second.anticheat.as_ref().unwrap().now_ms(0);
+    assert_eq!(now, 5_000.0);
+    assert_eq!(g.anticheat.vl_at(&config, Check::Ground, now), 3.0);
     assert_eq!(g.anticheat.timer.ms, 123.0);
     // The server's settings changed: the region's hub takes them at its next start.
     let mut changed = config.clone();
@@ -797,6 +844,54 @@ fn a_players_anticheat_state_follows_them_across_hubs() {
     hub.set_anticheat(changed.clone());
     second.copy_region_settings(&hub);
     assert_eq!(second.anticheat.as_ref().unwrap().config, changed);
+}
+
+/// A reused region shell updated for another dimension's host hub picks up that host's
+/// `encoder.mod_level` so `block_entity_update_tag` receives the new dimension's `LevelRef`.
+#[test]
+fn copy_region_settings_updates_reused_shell_encoder_mod_level() {
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Option<([i32; 3], mod_api::LevelRef)>> = Mutex::new(None);
+    fn record(
+        pos: [i32; 3],
+        level: mod_api::LevelRef,
+        _: &crate::containers::ModBlockEntity,
+    ) -> Option<horizon_core::nbt::Compound> {
+        *SEEN.lock().unwrap() = Some((pos, level));
+        Some(horizon_core::nbt::Compound::new())
+    }
+
+    let overworld = mod_api::LevelRef::new(
+        mod_api::WorldEpoch::new(1),
+        mod_api::DimensionKey::OVERWORLD,
+    );
+    let nether = mod_api::LevelRef::new(mod_api::WorldEpoch::new(1), mod_api::DimensionKey::NETHER);
+
+    let (mut ow_hub, _ow_out) = hub_with_a_guest();
+    ow_hub.encoder.mod_level = overworld;
+    ow_hub.encoder.mod_update_tag = Some(record);
+
+    // Spare region shell initially detached for an Overworld region.
+    let mut shell = ow_hub.region_shell();
+    assert_eq!(shell.encoder.mod_level, overworld);
+
+    // Reused for a Nether region (`lend_region` re-dimensions and copies region settings).
+    let (mut nether_hub, _nether_out) = hub_with_a_guest();
+    nether_hub.set_dimension("minecraft:the_nether");
+    nether_hub.encoder.mod_level = nether;
+    shell.set_dimension(&nether_hub.config.dimension.clone());
+    shell.copy_region_settings(&nether_hub);
+    assert_eq!(shell.encoder.mod_level, nether);
+
+    let entity =
+        crate::containers::BlockEntity::Mod(Box::new(crate::containers::ModBlockEntity::new(
+            "test:holder".into(),
+            crate::containers::ModBlockEntityFields::default(),
+        )));
+    *SEEN.lock().unwrap() = None;
+    assert!(shell.encoder.update_tag((4, 64, -2), 0, &entity).is_some());
+    assert_eq!(*SEEN.lock().unwrap(), Some(([4, 64, -2], nether)));
 }
 
 /// Unsigned `/say`, `/me`, and console/source chat reach players in other regions via the shared
@@ -858,7 +953,15 @@ fn unsigned_command_and_source_chat_reach_remote_regions_and_honor_hidden() {
     };
 
     // Unsigned `/say` from region reaches remote player on server hub.
-    region.broadcast_command_chat(0, "say_command", None, "hello all", &[], &mut Vec::new());
+    region.broadcast_command_chat(
+        0,
+        "say_command",
+        None,
+        &crate::text::Text::literal("hello all"),
+        false,
+        &[],
+        &mut Vec::new(),
+    );
     assert_eq!(disguised_texts(&server_out), vec!["hello all"]);
 
     // Unsigned `/me` hidden by `chat_recipient` does NOT reach the hidden remote player.
@@ -866,16 +969,21 @@ fn unsigned_command_and_source_chat_reach_remote_regions_and_honor_hidden() {
         0,
         "emote_command",
         None,
-        "secret emote",
+        &crate::text::Text::literal("secret emote"),
+        false,
         &[remote_uuid],
         &mut Vec::new(),
     );
     assert!(disguised_texts(&server_out).is_empty());
 
     // Source chat (console `/say`) reaches remote players.
-    region.broadcast_source_chat(
+    let bound = region.bind_chat_type(
         "say_command",
         horizon_protocol::text::literal("Server"),
+        None,
+    );
+    region.broadcast_source_chat(
+        &bound,
         horizon_protocol::text::literal("console hi"),
         None,
         &[],
@@ -885,7 +993,15 @@ fn unsigned_command_and_source_chat_reach_remote_regions_and_honor_hidden() {
     // Remote player with chat hidden (`chat_visibility != 0`) is skipped.
     server.guests.update(0, |g| g.info.chat_visibility = 2);
     server.publish_roster();
-    region.broadcast_command_chat(0, "say_command", None, "filtered", &[], &mut Vec::new());
+    region.broadcast_command_chat(
+        0,
+        "say_command",
+        None,
+        &crate::text::Text::literal("filtered"),
+        false,
+        &[],
+        &mut Vec::new(),
+    );
     assert!(disguised_texts(&server_out).is_empty());
 }
 
@@ -999,4 +1115,80 @@ fn refresh_permissions_updates_shared_roster_for_remote_regions() {
         0,
         "shared roster must reflect deop immediately"
     );
+}
+
+fn raws(events: &[HostEvent]) -> Vec<u8> {
+    (events.iter())
+        .filter_map(|event| match event {
+            HostEvent::RawPayload(delivery) => match &delivery.incoming.body {
+                crate::raw_payloads::Body::Payload(bytes) => Some(bytes.0[0]),
+                crate::raw_payloads::Body::Work(_) => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The guest each message in `events` is for was busy.
+fn refuse(hub: &mut Hub, events: Vec<HostEvent>) {
+    for event in events {
+        if let HostEvent::RawPayload(delivery) = event {
+            hub.defer_raw_payload(delivery);
+        }
+    }
+}
+
+/// Several of one player's messages can wait in the inbox: one put back for a busy guest keeps
+/// the ones behind it waiting, over ticks, until it has run.
+#[test]
+fn a_message_behind_a_busy_one_never_overtakes_it() {
+    crate::raw_payloads::test_support::with_peer(|transport| {
+        let (mut hub, _out) = raw_hub(transport);
+        (1..=3).for_each(|n| publish_raw(&hub, vec![n]));
+        with_input_context(|ctx| {
+            for _ in 0..3 {
+                drop(hub.poll(ctx));
+                let events = hub.drain_packets(ctx);
+                assert_eq!(raws(&events), [1]);
+                refuse(&mut hub, events);
+                assert_eq!(raws(&hub.drain_packets(ctx)), [0; 0], "2 waits");
+            }
+            drop(hub.poll(ctx));
+            for n in 1..=3 {
+                assert_eq!(raws(&hub.drain_packets(ctx)), [n]);
+            }
+        });
+    });
+}
+
+/// A player handed to another region takes the message a busy guest refused along, before the
+/// later ones, and a region tries it again at each of its own ticks.
+#[test]
+fn a_busy_message_goes_with_its_player_into_another_region() {
+    crate::raw_payloads::test_support::with_peer(|transport| {
+        let (mut hub, _out) = raw_hub(transport);
+        let conn = hub.guests[0].conn;
+        (1..=2).for_each(|n| publish_raw(&hub, vec![n]));
+        with_input_context(|ctx| {
+            drop(hub.poll(ctx));
+            let events = hub.drain_packets(ctx);
+            assert_eq!(raws(&events), [1]);
+            refuse(&mut hub, events);
+            drop(hub.drain_packets(ctx));
+            let mut region = hub.region_shell();
+            region.guests.extend(hub.hand_guests(&[conn]));
+            for _ in 0..2 {
+                assert_eq!(raws(&region.poll_region(ctx)), [0; 0]);
+                let events = region.drain_packets(ctx);
+                assert_eq!(raws(&events), [1], "2 waits");
+                refuse(&mut region, events);
+                assert_eq!(raws(&region.drain_packets(ctx)), [0; 0]);
+            }
+            drop(region.poll_region(ctx));
+            for n in 1..=2 {
+                assert_eq!(raws(&region.drain_packets(ctx)), [n]);
+            }
+            assert_eq!(raws(&hub.poll(ctx)), [0; 0], "the old hub kept nothing");
+        });
+    });
 }

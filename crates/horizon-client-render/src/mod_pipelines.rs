@@ -11,14 +11,66 @@
 //! from the quad's vanilla-space colour and to the frame, which stores vanilla's 2.2 encoding
 //! in every format the renderer draws today.
 use mod_api::{
-    Identifier, PipelineBlend, PipelineBuffer, PipelineTexture, PipelineTextureError,
-    RenderPipeline, RenderPipelineError, RenderPipelineRef, WorldDepth,
+    Identifier, PackBinding, PackPassSlot, PackUniformType, PipelineBlend, PipelineBuffer,
+    PipelineGeometryClass, PipelineTexture, PipelineTextureError, RenderPipeline,
+    RenderPipelineError, RenderPipelineRef, WorldDepth,
 };
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// The folder under each namespace's `shaders` the fragment files are read from.
+/// The folder under each namespace's `shaders` the WGSL fragment files are read from.
 const FOLDER: &str = "shaders/pipeline";
+
+/// The folder under each namespace's `shaders` the GLSL core shaders are read from.
+const CORE_FOLDER: &str = "shaders/core";
+
+/// Built-in GLSL include for textured mod pipelines (`#include <horizon:pipeline_sprite.glsl>`).
+const PIPELINE_SPRITE_INCLUDE: &str = "horizon:shaders/include/pipeline_sprite.glsl";
+
+/// Helper for sampling the pipeline's bound sprite rect inside `Sampler0` (same repeating
+/// integer-texel arithmetic as WGSL's `pipeline_texture`).
+const PIPELINE_SPRITE_GLSL: &str = "\
+#ifndef HORIZON_PIPELINE_SPRITE_GLSL
+#define HORIZON_PIPELINE_SPRITE_GLSL
+layout(std140) uniform SpriteRect {
+    vec4 HorizonSpriteRect;
+};
+vec4 sampleSprite(vec2 uv) {
+    vec2 size = vec2(textureSize(Sampler0, 0));
+    vec2 origin = round(HorizonSpriteRect.xy * size);
+    vec2 extent = max(round(HorizonSpriteRect.zw * size) - origin, vec2(1.0));
+    vec2 local = clamp(floor(fract(uv) * extent), vec2(0.0), extent - vec2(1.0));
+    vec4 texel = texelFetch(Sampler0, ivec2(origin + local), 0);
+    return vec4(pow(max(texel.rgb, vec3(0.0)), vec3(2.2)), texel.a);
+}
+#endif
+";
+
+/// Vertex glue for vanilla-style GLSL core shaders drawing [`mod_api::PipelineVertexFormat::PositionTexColor`].
+const GLSL_GLUE: crate::core_shader::Glue<'static> = crate::core_shader::Glue {
+    inputs: &[("Position", "vec3"), ("UV0", "vec2"), ("Color", "vec4")],
+    prelude: "layout(location = 0) in vec3 hz_pos;\n\
+              layout(location = 1) in vec2 hz_uv;\n\
+              layout(location = 2) in vec4 hz_color;",
+    setup: "Position = hz_pos; UV0 = hz_uv; Color = vec4(pow(max(hz_color.rgb, vec3(0.0)), vec3(2.2)), hz_color.a);",
+    // Horizon's ProjMat already carries wgpu's reversed 0..1 depth (zZeroToOne).
+    finish: "",
+    vertex_id: "int(gl_VertexIndex)",
+};
+
+/// Sanitizes GLSL fragment output for HDR float frames (no negative, NaN or > 65504 colour,
+/// coverage clamped to [0, 1]) while keeping light above 1.0 intact (docs/hdr-passes.md).
+const GLSL_FRAGMENT_GLUE: crate::core_shader::FragmentGlue<'static> =
+    crate::core_shader::FragmentGlue {
+        prelude: "",
+        color: "vec4(pow(vec3(\
+            hz_color.r > 0.0 ? min(hz_color.r, 65504.0) : 0.0,\
+            hz_color.g > 0.0 ? min(hz_color.g, 65504.0) : 0.0,\
+            hz_color.b > 0.0 ? min(hz_color.b, 65504.0) : 0.0), vec3(1.0 / 2.2)),\
+            clamp(hz_color.a > 0.0 ? hz_color.a : 0.0, 0.0, 1.0)\
+        )",
+    };
 
 /// The function a pipeline's file defines.
 const FUNCTION: &str = "pipeline_fragment";
@@ -221,29 +273,324 @@ pub const VERTEX_ENTRY: &str = "horizon_vs_pipeline";
 pub const FRAGMENT_ENTRY: &str = "horizon_fs_pipeline";
 
 static REGISTERED: OnceLock<Vec<RenderPipeline>> = OnceLock::new();
+static UNIFORM_LOOKUP: OnceLock<HashMap<&'static str, (&'static str, PackUniformType)>> =
+    OnceLock::new();
+
+/// Built-in Iris/OptiFine sampler names that mod `PackBinding` depth targets may not claim.
+const RESERVED_PACK_SAMPLERS: &[&str] = &[
+    "texture",
+    "gtexture",
+    "tex",
+    "lightmap",
+    "normals",
+    "specular",
+    "noisetex",
+    "depthtex0",
+    "depthtex1",
+    "depthtex2",
+    "shadow",
+    "watershadow",
+    "shadowtex0",
+    "shadowtex1",
+    "shadowtex0HW",
+    "shadowtex1HW",
+    "horizonWaterMask",
+];
+
+fn is_reserved_pack_sampler(name: &str) -> bool {
+    horizon_shaders::buffer_index(name).is_some()
+        || horizon_shaders::shadow_color(name).is_some()
+        || RESERVED_PACK_SAMPLERS.contains(&name)
+}
+
+fn is_reserved_pack_uniform(name: &str) -> bool {
+    crate::gfx::pack_uniforms::NAMES.contains(&name)
+        || horizon_shaders::DRAW_UNIFORMS
+            .iter()
+            .any(|(reserved, _)| *reserved == name)
+        || name.starts_with("hz_")
+}
+
+/// Validates every registered pipeline's optional [`PackBinding`] for GLSL syntax, reserved
+/// Iris/OptiFine sampler and uniform names, and cross-mod collisions on defines, depth-target
+/// samplers, depth-target ids, and uniforms. Pipelines whose binding is invalid are logged and
+/// dropped. Sharing a [`mod_api::PackDepthTarget::id`] across pipelines owned by the same mod
+/// is permitted.
+pub fn validate_pack_bindings(pipelines: &mut Vec<RenderPipeline>) {
+    let mut defines: HashMap<String, (String, String)> = HashMap::new();
+    let mut depth_samplers = HashMap::new();
+    let mut depth_ids: HashMap<String, String> = HashMap::new();
+    let mut uniforms: HashMap<String, (String, Option<String>, PackUniformType)> = HashMap::new();
+    let mut kept = Vec::with_capacity(pipelines.len());
+
+    for pipeline in std::mem::take(pipelines) {
+        let Some(binding) = &pipeline.pack_binding else {
+            kept.push(pipeline);
+            continue;
+        };
+        let owner = pipeline.owner();
+        let refusal = validate_one_pack_binding(
+            owner,
+            binding,
+            &defines,
+            &depth_samplers,
+            &depth_ids,
+            &uniforms,
+        );
+        if let Err(reason) = refusal {
+            log::warn!(
+                "register_render_pipelines: mod {owner}: pipeline {} pack_binding refused: {reason}",
+                pipeline.id
+            );
+            continue;
+        }
+        for (name, value) in &binding.defines {
+            defines
+                .entry(name.clone())
+                .or_insert_with(|| (owner.to_owned(), value.clone()));
+        }
+        if let Some(target) = &binding.depth_target {
+            depth_samplers
+                .entry(target.sampler.clone())
+                .or_insert_with(|| (owner.to_owned(), target.id.clone()));
+            depth_ids
+                .entry(target.id.clone())
+                .or_insert_with(|| owner.to_owned());
+        }
+        for uniform in &binding.frame_uniforms {
+            uniforms
+                .entry(uniform.name.clone())
+                .or_insert_with(|| (owner.to_owned(), None, uniform.ty));
+            if let Some(prev) = &uniform.previous_name {
+                uniforms
+                    .entry(prev.clone())
+                    .or_insert_with(|| (owner.to_owned(), Some(uniform.name.clone()), uniform.ty));
+            }
+        }
+        kept.push(pipeline);
+    }
+    *pipelines = kept;
+}
+
+fn validate_one_pack_binding(
+    owner: &str,
+    binding: &PackBinding,
+    defines: &HashMap<String, (String, String)>,
+    depth_samplers: &HashMap<String, (String, String)>,
+    depth_ids: &HashMap<String, String>,
+    uniforms: &HashMap<String, (String, Option<String>, PackUniformType)>,
+) -> Result<(), String> {
+    binding.validate_syntax()?;
+    for (name, value) in &binding.defines {
+        if let Some((other, prev_value)) = defines.get(name) {
+            if other != owner {
+                return Err(format!(
+                    "define `{name}` collides between mod `{other}` and mod `{owner}`"
+                ));
+            }
+            if prev_value != value {
+                return Err(format!(
+                    "define `{name}` redeclared with conflicting value (`{prev_value}` vs `{value}`)"
+                ));
+            }
+        }
+    }
+    if let Some(target) = &binding.depth_target {
+        if is_reserved_pack_sampler(&target.sampler) {
+            return Err(format!(
+                "depth target sampler `{}` collides with a reserved shader-pack sampler",
+                target.sampler
+            ));
+        }
+        if let Some((other, id)) = depth_samplers.get(&target.sampler)
+            && (other != owner || id != &target.id)
+        {
+            return Err(format!(
+                "depth target sampler `{}` collides between mod `{other}` and mod `{owner}`",
+                target.sampler
+            ));
+        }
+        if let Some(other) = depth_ids.get(&target.id)
+            && other != owner
+        {
+            return Err(format!(
+                "depth target id `{}` collides between mod `{other}` and mod `{owner}`",
+                target.id
+            ));
+        }
+    }
+    for uniform in &binding.frame_uniforms {
+        for uname in std::iter::once(uniform.name.as_str()).chain(uniform.previous_name.as_deref())
+        {
+            if is_reserved_pack_uniform(uname) {
+                return Err(format!(
+                    "uniform `{uname}` collides with a reserved shader-pack uniform"
+                ));
+            }
+            let source = (uname != uniform.name).then_some(&uniform.name);
+            if let Some((other, previous_of, prev_ty)) = uniforms.get(uname) {
+                if other != owner || previous_of.as_ref() != source {
+                    return Err(format!(
+                        "uniform `{uname}` collides between mod `{other}` and mod `{owner}`"
+                    ));
+                }
+                if *prev_ty != uniform.ty {
+                    return Err(format!(
+                        "uniform `{uname}` redeclared with conflicting type ({prev_ty:?} vs {:?})",
+                        uniform.ty
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Publish the mods' registrations once at startup, as `register_render_pipelines` left them:
 /// each id once, in a namespace its mod owns. A pipeline's place in the list is its slot.
-pub fn register(pipelines: Vec<RenderPipeline>) {
+pub fn register(mut pipelines: Vec<RenderPipeline>) {
+    validate_pack_bindings(&mut pipelines);
     if REGISTERED.set(pipelines).is_err() {
         log::warn!("Render pipelines already registered; keeping the first list");
     }
 }
 
 /// The registered pipelines; none until registration publishes them.
-fn registered() -> &'static [RenderPipeline] {
+pub fn registered() -> &'static [RenderPipeline] {
     REGISTERED.get().map_or(&[], Vec::as_slice)
 }
 
+/// O(1) lookup of a declared mod shader-pack uniform name and its expected [`PackUniformType`],
+/// returning a `&'static str` key so per-frame submission allocates nothing.
+pub fn lookup_pack_uniform(name: &str) -> Option<(&'static str, PackUniformType)> {
+    let map = UNIFORM_LOOKUP.get_or_init(|| {
+        let mut map = HashMap::new();
+        for pipeline in registered() {
+            if let Some(binding) = &pipeline.pack_binding {
+                for uniform in &binding.frame_uniforms {
+                    map.entry(uniform.name.as_str())
+                        .or_insert((uniform.name.as_str(), uniform.ty));
+                }
+            }
+        }
+        map
+    });
+    map.get(name).copied()
+}
+
+fn pack_blend_for(blend: PipelineBlend) -> horizon_shaders::Blend {
+    use horizon_shaders::Factor;
+    match blend {
+        PipelineBlend::Additive => [Factor::SrcAlpha, Factor::One, Factor::Zero, Factor::One],
+        _ => [
+            Factor::SrcAlpha,
+            Factor::OneMinusSrcAlpha,
+            Factor::One,
+            Factor::OneMinusSrcAlpha,
+        ],
+    }
+}
+
+fn pack_slot_for(slot: PackPassSlot) -> horizon_shaders::ModPassSlot {
+    match slot {
+        PackPassSlot::Shadow => horizon_shaders::ModPassSlot::Shadow,
+        PackPassSlot::AfterSky => horizon_shaders::ModPassSlot::AfterSky,
+        PackPassSlot::AfterOpaqueGbuffers => horizon_shaders::ModPassSlot::AfterOpaqueGbuffers,
+        PackPassSlot::AfterTranslucentGbuffers => {
+            horizon_shaders::ModPassSlot::AfterTranslucentGbuffers
+        }
+        PackPassSlot::AfterWeather => horizon_shaders::ModPassSlot::AfterWeather,
+        _ => horizon_shaders::ModPassSlot::AfterTranslucentGbuffers,
+    }
+}
+
+/// Builds shader-pack program requests for all registered pipelines that carry a [`PackBinding`]
+/// or a non-default [`PipelineGeometryClass`].
+pub fn pack_program_requests() -> Vec<horizon_shaders::ModProgramRequest> {
+    pack_program_requests_of(registered())
+}
+
+/// Builds shader-pack program requests for `pipelines`. `default_blend` is slot-aware: `None`
+/// for `AfterOpaqueGbuffers` and `Shadow`, and derived from `pipeline.blend` for translucent,
+/// sky, and weather slots. Pipelines with `frame_uniforms` or `defines` but no explicit program
+/// chain still emit a request so their uniforms and defines are registered with the pack;
+/// pipelines with a non-default [`PipelineGeometryClass`] and no [`PackBinding`] also emit a
+/// request using their geometry class's default program chain and slot, while default `Basic`
+/// pipelines without a [`PackBinding`] stay on the fallback WGSL path.
+pub fn pack_program_requests_of(
+    pipelines: &[RenderPipeline],
+) -> Vec<horizon_shaders::ModProgramRequest> {
+    pipelines
+        .iter()
+        .enumerate()
+        .filter_map(|(pipeline_slot, pipeline)| {
+            if pipeline.pack_binding.is_none()
+                && pipeline.geometry_class == PipelineGeometryClass::Basic
+            {
+                return None;
+            }
+            let binding = pipeline.pack_binding.as_ref();
+            let slot = pipeline.effective_pack_slot();
+            let default_blend = match slot {
+                PackPassSlot::AfterOpaqueGbuffers | PackPassSlot::Shadow => None,
+                _ => Some(pack_blend_for(pipeline.blend)),
+            };
+            let programs = pipeline
+                .effective_pack_programs()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let (depth_target_id, depth_sampler, write_depth) =
+                match binding.and_then(|b| b.depth_target.as_ref()) {
+                    Some(t) => (Some(t.id.clone()), Some(t.sampler.clone()), t.write_depth),
+                    None => (None, None, pipeline.depth_write),
+                };
+            Some(horizon_shaders::ModProgramRequest {
+                pipeline_slot,
+                id: pipeline.id.to_string(),
+                programs,
+                slot: pack_slot_for(slot),
+                defines: binding.map_or_else(Vec::new, |b| b.defines.clone()),
+                depth_target_id,
+                depth_sampler,
+                write_depth,
+                through_walls: pipeline.depth == WorldDepth::ThroughWalls,
+                uniforms: binding.map_or_else(Vec::new, |b| {
+                    b.frame_uniforms
+                        .iter()
+                        .map(|u| (u.name.clone(), u.previous_name.clone()))
+                        .collect()
+                }),
+                glsl_declarations: binding
+                    .and_then(|b| b.glsl_input.as_ref())
+                    .map(|g| g.declarations.clone()),
+                glsl_vertex_body: binding
+                    .and_then(|b| b.glsl_input.as_ref())
+                    .map(|g| g.vertex_body.clone()),
+                default_blend,
+            })
+        })
+        .collect()
+}
+
+/// A compiled mod pipeline shader, ready for `gfx::mod_pipelines` to build on the GPU.
+#[derive(Clone, Debug)]
+pub enum BuiltShader {
+    /// A single-stage WGSL fragment shader composed with Horizon's prelude and entry points.
+    Wgsl(String),
+    /// A two-stage vanilla-style GLSL core shader translated into validated naga modules.
+    Glsl(std::sync::Arc<crate::core_shader::CoreProgram>),
+}
+
 /// A registered pipeline one resource load built: a shader that compiles and its fixed state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Built {
     /// The owning mod, not necessarily the pipeline namespace.
     pub owner: String,
     /// The pipeline's id, for the log.
     pub id: Identifier,
-    /// The whole shader: prelude, the mod's file, entry points.
-    pub shader: String,
+    /// The checked shader (WGSL or two-stage GLSL).
+    pub shader: BuiltShader,
     pub blend: PipelineBlend,
     pub depth: WorldDepth,
     /// Whether the load may go on without it ([`RenderPipeline::optional()`]).
@@ -257,6 +604,10 @@ pub struct Built {
     pub buffers: Vec<u32>,
     /// Whether it writes the depth of its surface ([`RenderPipeline::writes_depth`]).
     pub depth_write: bool,
+    /// Geometry class for shader-pack integration.
+    pub geometry_class: PipelineGeometryClass,
+    /// Optional declarative shader-pack binding metadata.
+    pub pack_binding: Option<PackBinding>,
 }
 
 /// What a pipeline's shader binds beyond group 0, as its registration asks.
@@ -354,8 +705,33 @@ impl Pipelines {
             .iter()
             .map(|pipeline| {
                 let mut file = fragment_file(&pipeline.fragment);
-                let loaded = read(&file)
-                    .and_then(|text| compose_with(&text, Features::of(pipeline)))
+                let loaded = pipeline
+                    .validate_defines()
+                    .and_then(|()| match &pipeline.vertex {
+                        None => read(&file)
+                            .and_then(|text| compose_with(&text, Features::of(pipeline)))
+                            .map(BuiltShader::Wgsl),
+                        Some(vertex) => {
+                            let vertex_path = core_file(vertex, "vsh");
+                            let fragment_path = core_file(&pipeline.fragment, "fsh");
+                            file = vertex_path.clone();
+                            let vertex_src = read(&vertex_path)?;
+                            file = fragment_path.clone();
+                            let fragment_src = read(&fragment_path)?;
+                            translate_glsl(
+                                pipeline,
+                                vertex,
+                                (&vertex_path, &vertex_src),
+                                (&fragment_path, &fragment_src),
+                                &read,
+                            )
+                            .map(|program| BuiltShader::Glsl(std::sync::Arc::new(program)))
+                            .map_err(|(err_file, reason)| {
+                                file = err_file;
+                                reason
+                            })
+                        }
+                    })
                     .and_then(|shader| {
                         let texture = match &pipeline.texture {
                             None => None,
@@ -378,6 +754,8 @@ impl Pipelines {
                         scene_depth: pipeline.scene_depth,
                         buffers: pipeline.buffers.iter().map(|b| b.size).collect(),
                         depth_write: pipeline.depth_write,
+                        geometry_class: pipeline.geometry_class,
+                        pack_binding: pipeline.pack_binding.clone(),
                     }),
                     Err(reason) => {
                         let refusal = format!(
@@ -486,6 +864,125 @@ fn fragment_file(fragment: &Identifier) -> String {
         fragment.namespace(),
         fragment.path()
     )
+}
+
+/// `mymod:beam/glow` with `vsh` is `assets/mymod/shaders/core/beam/glow.vsh`.
+fn core_file(shader: &Identifier, ext: &str) -> String {
+    format!(
+        "assets/{}/{CORE_FOLDER}/{}.{ext}",
+        shader.namespace(),
+        shader.path()
+    )
+}
+
+/// The directory prefix (`mymod:shaders/core/beam/`) for resolving `"relative"` includes from
+/// `shader`.
+fn core_dir(shader: &Identifier) -> String {
+    let path = shader.path();
+    let sub = match path.rfind('/') {
+        Some(slash) => &path[..=slash],
+        None => "",
+    };
+    format!("{}:{CORE_FOLDER}/{sub}", shader.namespace())
+}
+
+/// Translates and validates a vanilla-style GLSL core-shader pair for a mod render pipeline,
+/// returning `(file_path, message)` on failure so the error names the exact stage and file.
+fn translate_glsl(
+    pipeline: &RenderPipeline,
+    vertex_id: &Identifier,
+    (vertex_path, vertex_src): (&str, &str),
+    (fragment_path, fragment_src): (&str, &str),
+    read: &impl Fn(&str) -> Result<String, String>,
+) -> Result<crate::core_shader::CoreProgram, (String, String)> {
+    let textured = pipeline.texture.is_some();
+    let mut define_strings = Vec::with_capacity(pipeline.defines.len());
+    for (name, value) in &pipeline.defines {
+        if value.is_empty() {
+            define_strings.push(name.clone());
+        } else {
+            define_strings.push(format!("{name} {value}"));
+        }
+    }
+    let define_refs: Vec<&str> = define_strings.iter().map(String::as_str).collect();
+    let include = |id: &str| {
+        if textured && id == PIPELINE_SPRITE_INCLUDE {
+            return Some(PIPELINE_SPRITE_GLSL.to_owned());
+        }
+        let (ns, path) = id.split_once(':')?;
+        read(&format!("assets/{ns}/{path}")).ok()
+    };
+    let vertex_dir = core_dir(vertex_id);
+    let fragment_dir = core_dir(&pipeline.fragment);
+    let program = crate::core_shader::translate_core_in_dirs(
+        crate::core_shader::CoreStage {
+            src: vertex_src,
+            dir: &vertex_dir,
+        },
+        crate::core_shader::CoreStage {
+            src: fragment_src,
+            dir: &fragment_dir,
+        },
+        &define_refs,
+        &include,
+        &GLSL_GLUE,
+        (
+            &|name| textured && name == "SpriteRect",
+            if textured { &["SpriteRect"] } else { &[] },
+        ),
+        Some(&GLSL_FRAGMENT_GLUE),
+    )
+    .map_err(|err| match err {
+        crate::core_shader::CoreStageError::Vertex(msg) => {
+            (vertex_path.to_owned(), format!("vertex shader: {msg}"))
+        }
+        crate::core_shader::CoreStageError::Fragment(msg) => {
+            (fragment_path.to_owned(), format!("fragment shader: {msg}"))
+        }
+        crate::core_shader::CoreStageError::Link(msg) => (fragment_path.to_owned(), msg),
+    })?;
+    check_glsl_stage("vertex", &program.vertex, textured)
+        .map_err(|msg| (vertex_path.to_owned(), format!("vertex shader: {msg}")))?;
+    check_glsl_stage("fragment", &program.fragment, textured)
+        .map_err(|msg| (fragment_path.to_owned(), format!("fragment shader: {msg}")))?;
+    Ok(program)
+}
+
+/// Checks sampler availability, expression/texture-read budgets, and backend translation for one
+/// translated GLSL stage.
+fn check_glsl_stage(stage: &str, module: &naga::Module, textured: bool) -> Result<(), String> {
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(module)
+        .map_err(|e| format!("{stage} validation failed: {}", e.into_inner()))?;
+    let entry = info.get_entry_point(0);
+    for (handle, global) in module.global_variables.iter() {
+        let Some(binding) = global.binding.as_ref() else {
+            continue;
+        };
+        if entry[handle].is_empty() {
+            continue;
+        }
+        if binding.group == 0 && (binding.binding == 4 || binding.binding == 5) && !textured {
+            return Err("Sampler0 requires a texture (`RenderPipeline::textured`)".into());
+        }
+        if binding.group == 0 && (6..10).contains(&binding.binding) {
+            return Err("only Sampler0 is available on mod render pipelines".into());
+        }
+    }
+    let (expressions, texture_reads) = horizon_shader_api::check::cost(module);
+    if expressions > horizon_shader_api::check::MAX_EXPRESSIONS {
+        return Err(format!(
+            "{expressions} expressions in the translated {stage} shader; a pipeline shader may hold {}",
+            horizon_shader_api::check::MAX_EXPRESSIONS
+        ));
+    }
+    if texture_reads > horizon_shader_api::check::MAX_TEXTURE_READS {
+        return Err(format!(
+            "{texture_reads} texture reads in the translated {stage} shader; a pipeline shader may write {}",
+            horizon_shader_api::check::MAX_TEXTURE_READS
+        ));
+    }
+    contain_backend_translation(|| horizon_shader_api::check::translate_backends(module, &info))
 }
 
 /// `texture` as a load finds it, or its named refusal.
@@ -753,6 +1250,54 @@ fn signature(module: &naga::Module, depth_write: bool) -> Result<(), (Option<usi
 mod tests {
     use super::*;
 
+    /// The composed shader's resource bindings as naga reads them: group, binding, name and
+    /// address space.
+    fn bindings(shader: &str) -> Vec<(u32, u32, String, naga::AddressSpace)> {
+        let module = naga::front::wgsl::parse_str(shader).unwrap();
+        module
+            .global_variables
+            .iter()
+            .filter_map(|(_, global)| {
+                let at = global.binding.as_ref()?;
+                Some((at.group, at.binding, global.name.clone()?, global.space))
+            })
+            .collect()
+    }
+
+    /// Whether the composed shader binds anything in `group`.
+    fn binds_group(shader: &str, group: u32) -> bool {
+        bindings(shader).iter().any(|(g, ..)| *g == group)
+    }
+
+    /// Whether the composed shader's fragment stage writes the fragment's depth.
+    fn writes_frag_depth(shader: &str) -> bool {
+        let module = naga::front::wgsl::parse_str(shader).unwrap();
+        let frag_depth = |binding: &Option<naga::Binding>| {
+            matches!(
+                binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth))
+            )
+        };
+        module
+            .entry_points
+            .iter()
+            .filter(|entry| entry.stage == naga::ShaderStage::Fragment)
+            .filter_map(|entry| entry.function.result.as_ref())
+            .any(|result| {
+                frag_depth(&result.binding)
+                    || matches!(&module.types[result.ty].inner,
+                        naga::TypeInner::Struct { members, .. }
+                            if members.iter().any(|m| frag_depth(&m.binding)))
+            })
+    }
+
+    /// Whether the composed shader binds `name` at `group` and `binding`.
+    fn binds(shader: &str, group: u32, binding: u32, name: &str) -> bool {
+        bindings(shader)
+            .iter()
+            .any(|(g, b, n, _)| (*g, *b, n.as_str()) == (group, binding, name))
+    }
+
     #[test]
     fn fragment_cannot_read_vertex_uniform() {
         assert!(compose("fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return horizon_pipeline_view * input.color; }").unwrap_err().contains("horizon_pipeline_view"));
@@ -956,7 +1501,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
     fn only_a_textured_pipeline_samples_and_neither_binds_its_own() {
         let sample = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_texture(input.uv) * input.color; }";
         let shader = compose_with(sample, TEXTURED).unwrap();
-        assert!(shader.contains("@group(2) @binding(0) var horizon_pipeline_texture"));
+        assert!(binds(&shader, 2, 0, "horizon_pipeline_texture"));
         assert!(
             compose(sample)
                 .unwrap_err()
@@ -970,7 +1515,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
                 .contains("declares a binding")
         );
         // Untextured pipelines compose as before: no group 2.
-        assert!(!compose(GLOW).unwrap().contains("@group(2)"));
+        assert!(!binds_group(&compose(GLOW).unwrap(), 2));
     }
 
     const DEPTH: &str = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
@@ -989,13 +1534,17 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
     #[test]
     fn only_a_depth_reading_pipeline_reads_the_scene_depth() {
         let shader = compose_with(DEPTH, READS_DEPTH).unwrap();
-        assert!(shader.contains("var horizon_pipeline_scene_depth: texture_depth_2d"));
+        assert!(
+            bindings(&shader)
+                .iter()
+                .any(|(group, _, name, _)| *group == 1 && name == "horizon_pipeline_scene_depth")
+        );
         assert!(
             compose(DEPTH)
                 .unwrap_err()
                 .contains("RenderPipeline::reads_scene_depth")
         );
-        assert!(!compose(GLOW).unwrap().contains("@group(1)"));
+        assert!(!binds_group(&compose(GLOW).unwrap(), 1));
         let both = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_texture(input.uv) * pipeline_scene_depth(input); }";
         let textured_and_depth = Features {
             textured: true,
@@ -1038,7 +1587,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
             ..Features::default()
         };
         let shader = compose_with(surface, writes).unwrap();
-        assert!(shader.contains("@builtin(frag_depth)"));
+        assert!(writes_frag_depth(&shader));
         assert!(
             compose(surface)
                 .unwrap_err()
@@ -1051,7 +1600,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
                 .unwrap_err()
                 .contains("PipelineSurface")
         );
-        assert!(!compose(GLOW).unwrap().contains("frag_depth"));
+        assert!(!writes_frag_depth(&compose(GLOW).unwrap()));
 
         let registered = [pipeline("example:surface", "example:surface").writes_depth()];
         let set = Pipelines::build(&registered, 1, |_| Ok(surface.to_owned())).unwrap();
@@ -1079,12 +1628,16 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
             },
         )
         .unwrap();
-        assert!(
-            shader.contains("@group(2) @binding(3) var<storage, read> blasts: array<vec4<f32>>;")
-        );
-        assert!(
-            shader.contains("@group(2) @binding(4) var<storage, read> grid: array<vec4<f32>>;")
-        );
+        let read = naga::AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD,
+        };
+        let found = bindings(&shader);
+        for (binding, name) in [(3, "blasts"), (4, "grid")] {
+            assert!(
+                found.contains(&(2, binding, name.to_owned(), read)),
+                "{name} at 2, {binding}: {found:?}"
+            );
+        }
         assert!(compose(reads).unwrap_err().contains("blasts"));
         let textured = "fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_texture(input.uv) * blasts[0]; }";
         let both = Features {
@@ -1278,5 +1831,559 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return pipeline_textur
             err.contains("translator panicked") && err.contains("simulated backend ICE"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn pack_binding_validation_rejects_reserved_names_and_cross_mod_collisions() {
+        use mod_api::{PackDepthTarget, PackUniformDecl};
+
+        let make = |id: &str, binding: PackBinding| {
+            RenderPipeline::new(
+                Identifier::parse(id).unwrap(),
+                Identifier::parse(id).unwrap(),
+                PipelineBlend::Translucent,
+                WorldDepth::Tested,
+            )
+            .pack_binding(binding)
+        };
+
+        // Reserved sampler collision (colortex0 / depthtex0 / shadowcolor0).
+        let mut reserved_sampler = vec![
+            make(
+                "moda:bad_colortex",
+                PackBinding::new().depth_target(PackDepthTarget::new("a", "colortex0", true)),
+            ),
+            make(
+                "moda:bad_depth",
+                PackBinding::new().depth_target(PackDepthTarget::new("b", "depthtex0", true)),
+            ),
+            make(
+                "moda:bad_shadow",
+                PackBinding::new().depth_target(PackDepthTarget::new("c", "shadowcolor0", true)),
+            ),
+            make(
+                "moda:good",
+                PackBinding::new().depth_target(PackDepthTarget::new("ok", "modAuxDepth", true)),
+            ),
+        ];
+        validate_pack_bindings(&mut reserved_sampler);
+        assert_eq!(reserved_sampler.len(), 1);
+        assert_eq!(reserved_sampler[0].id.to_string(), "moda:good");
+
+        // Reserved uniform collision (`cameraPosition`, `renderStage`, `hz_target`).
+        let mut reserved_uniform = vec![
+            make(
+                "moda:bad_cam",
+                PackBinding::new().uniform(PackUniformDecl::new(
+                    "cameraPosition",
+                    PackUniformType::Vec3,
+                )),
+            ),
+            make(
+                "moda:bad_draw",
+                PackBinding::new()
+                    .uniform(PackUniformDecl::new("renderStage", PackUniformType::Int)),
+            ),
+            make(
+                "moda:ok_u",
+                PackBinding::new().uniform(
+                    PackUniformDecl::new("modCustomTime", PackUniformType::Float)
+                        .with_previous("prevModCustomTime"),
+                ),
+            ),
+        ];
+        validate_pack_bindings(&mut reserved_uniform);
+        assert_eq!(reserved_uniform.len(), 1);
+        assert_eq!(reserved_uniform[0].id.to_string(), "moda:ok_u");
+
+        // Cross-mod collision check via validate_one_pack_binding directly.
+        let mut defines = HashMap::new();
+        defines.insert(
+            "SHARED_DEF".to_owned(),
+            ("mod_a".to_owned(), "1".to_owned()),
+        );
+        let mut depth_samplers = HashMap::new();
+        depth_samplers.insert(
+            "modAuxDepth".to_owned(),
+            ("mod_a".to_owned(), "shared_depth".to_owned()),
+        );
+        let mut depth_ids = HashMap::new();
+        depth_ids.insert("shared_depth".to_owned(), "mod_a".to_owned());
+        let mut uniforms = HashMap::new();
+        uniforms.insert(
+            "modUniform".to_owned(),
+            ("mod_a".to_owned(), None, PackUniformType::Vec3),
+        );
+
+        // Same mod sharing depth_target.id, define with identical value, or uniform with
+        // identical type is permitted.
+        assert!(
+            validate_one_pack_binding(
+                "mod_a",
+                &PackBinding::new()
+                    .define("SHARED_DEF", "1")
+                    .depth_target(PackDepthTarget::new("shared_depth", "modAuxDepth", false))
+                    .uniform(PackUniformDecl::new("modUniform", PackUniformType::Vec3)),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_ok()
+        );
+        // Same mod redeclaring a define with a different value or a uniform with a different
+        // type is refused.
+        assert!(
+            validate_one_pack_binding(
+                "mod_a",
+                &PackBinding::new().define("SHARED_DEF", "2"),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_one_pack_binding(
+                "mod_a",
+                &PackBinding::new()
+                    .uniform(PackUniformDecl::new("modUniform", PackUniformType::Float)),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_err()
+        );
+        // Different mod collides on define, depth_id, depth_sampler, or uniform.
+        assert!(
+            validate_one_pack_binding(
+                "mod_b",
+                &PackBinding::new().define("SHARED_DEF", "1"),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_one_pack_binding(
+                "mod_b",
+                &PackBinding::new().depth_target(PackDepthTarget::new(
+                    "shared_depth",
+                    "otherSampler",
+                    true
+                )),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_one_pack_binding(
+                "mod_b",
+                &PackBinding::new()
+                    .uniform(PackUniformDecl::new("modUniform", PackUniformType::Vec3,)),
+                &defines,
+                &depth_samplers,
+                &depth_ids,
+                &uniforms,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pack_program_requests_are_slot_aware_and_keep_uniform_only_bindings() {
+        use mod_api::PackUniformDecl;
+
+        let opaque = RenderPipeline::new(
+            Identifier::parse("mine:opaque").unwrap(),
+            Identifier::parse("mine:opaque").unwrap(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .geometry_class(PipelineGeometryClass::Terrain)
+        .pack_binding(PackBinding::new().programs(vec!["gbuffers_terrain".into()]));
+
+        let translucent = RenderPipeline::new(
+            Identifier::parse("mine:water").unwrap(),
+            Identifier::parse("mine:water").unwrap(),
+            PipelineBlend::Additive,
+            WorldDepth::Tested,
+        )
+        .geometry_class(PipelineGeometryClass::Translucent)
+        .pack_binding(PackBinding::new().programs(vec!["gbuffers_water".into()]));
+
+        let uniform_only = RenderPipeline::new(
+            Identifier::parse("mine:uniforms").unwrap(),
+            Identifier::parse("mine:uniforms").unwrap(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .pack_binding(
+            PackBinding::new()
+                .define("MOD_ACTIVE", "1")
+                .uniform(PackUniformDecl::new("modPhase", PackUniformType::Float)),
+        );
+
+        let class_only = RenderPipeline::new(
+            Identifier::parse("mine:class_terrain").unwrap(),
+            Identifier::parse("mine:class_terrain").unwrap(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .geometry_class(PipelineGeometryClass::Terrain);
+
+        let plain_basic = RenderPipeline::new(
+            Identifier::parse("mine:plain").unwrap(),
+            Identifier::parse("mine:plain").unwrap(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        );
+
+        let requests =
+            pack_program_requests_of(&[opaque, translucent, uniform_only, class_only, plain_basic]);
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].default_blend, None);
+        assert!(requests[1].default_blend.is_some());
+        assert_eq!(requests[2].programs, ["gbuffers_basic"]);
+        assert_eq!(requests[2].uniforms.len(), 1);
+        assert_eq!(requests[2].defines, vec![("MOD_ACTIVE".into(), "1".into())]);
+        assert_eq!(requests[3].pipeline_slot, 3);
+        assert_eq!(
+            requests[3].slot,
+            horizon_shaders::ModPassSlot::AfterOpaqueGbuffers
+        );
+        assert_eq!(requests[3].default_blend, None);
+        assert_eq!(
+            requests[3].programs,
+            [
+                "gbuffers_terrain",
+                "gbuffers_textured_lit",
+                "gbuffers_textured",
+                "gbuffers_basic",
+            ]
+        );
+    }
+
+    const VANILLA_PROJECTION_INC: &str =
+        "layout(std140) uniform Projection {\n    mat4 ProjMat;\n};\n";
+    const VANILLA_DYNAMIC_TRANSFORMS_INC: &str = "\
+layout(std140) uniform DynamicTransforms {
+    mat4 ModelViewMat;
+    mat4 TextureMat;
+    vec4 ColorModulator;
+    vec3 ModelOffset;
+};
+";
+    const GLSL_VSH: &str = "\
+#version 330
+#include <minecraft:projection.glsl>
+#include <minecraft:dynamictransforms.glsl>
+#include \"beam_common.glsl\"
+in vec3 Position;
+in vec2 UV0;
+in vec4 Color;
+out vec2 texCoord0;
+out vec4 vertexColor;
+void main() {
+    gl_Position = ProjMat * ModelViewMat * vec4(Position * BEAM_SCALE, 1.0);
+    texCoord0 = UV0;
+    vertexColor = Color;
+}
+";
+    const GLSL_FSH: &str = "\
+#version 330
+#include <minecraft:dynamictransforms.glsl>
+in vec2 texCoord0;
+in vec4 vertexColor;
+out vec4 fragColor;
+void main() {
+    vec4 c = vertexColor * ColorModulator;
+#ifdef BOOST_BRIGHTNESS
+    c.rgb *= float(BOOST_FACTOR);
+#endif
+    fragColor = vec4(c.rgb * texCoord0.y, c.a);
+}
+";
+
+    #[test]
+    fn glsl_core_shader_with_defines_and_includes_builds_alongside_wgsl() {
+        let registered = [
+            pipeline("example:wgsl_glow", "example:glow"),
+            pipeline("example:glsl_beam", "example:fx/beam")
+                .vertex_shader(id("example:fx/beam"))
+                .define("BOOST_BRIGHTNESS")
+                .define_value("BOOST_FACTOR", "2"),
+        ];
+        let read = |file: &str| match file {
+            "assets/example/shaders/pipeline/glow.wgsl" => Ok(GLOW.to_owned()),
+            "assets/example/shaders/core/fx/beam.vsh" => Ok(GLSL_VSH.to_owned()),
+            "assets/example/shaders/core/fx/beam.fsh" => Ok(GLSL_FSH.to_owned()),
+            "assets/example/shaders/core/fx/beam_common.glsl" => {
+                Ok("const float BEAM_SCALE = 1.25;\n".to_owned())
+            }
+            "assets/minecraft/shaders/include/projection.glsl" => {
+                Ok(VANILLA_PROJECTION_INC.to_owned())
+            }
+            "assets/minecraft/shaders/include/dynamictransforms.glsl" => {
+                Ok(VANILLA_DYNAMIC_TRANSFORMS_INC.to_owned())
+            }
+            other => Err(format!("not found: {other}")),
+        };
+        let set = Pipelines::build(&registered, 11, read).unwrap();
+        let wgsl_ref = set.resolve(&id("example:wgsl_glow")).unwrap();
+        let glsl_ref = set.resolve(&id("example:glsl_beam")).unwrap();
+        assert_eq!(set.slot(wgsl_ref), Ok(0));
+        assert_eq!(set.slot(glsl_ref), Ok(1));
+        assert!(matches!(
+            set.built()[0].as_ref().unwrap().shader,
+            BuiltShader::Wgsl(_)
+        ));
+        assert!(matches!(
+            set.built()[1].as_ref().unwrap().shader,
+            BuiltShader::Glsl(_)
+        ));
+    }
+
+    #[test]
+    fn glsl_textured_pipeline_supports_sampler0_and_sprite_include_and_refuses_when_untextured() {
+        let textured_fsh = "\
+#version 330
+uniform sampler2D Sampler0;
+#include <horizon:pipeline_sprite.glsl>
+in vec2 texCoord0;
+in vec4 vertexColor;
+out vec4 fragColor;
+void main() {
+    fragColor = sampleSprite(texCoord0) * vertexColor;
+}
+";
+        let simple_vsh = "\
+#version 330
+#include <minecraft:projection.glsl>
+in vec3 Position;
+in vec2 UV0;
+in vec4 Color;
+out vec2 texCoord0;
+out vec4 vertexColor;
+void main() {
+    gl_Position = ProjMat * vec4(Position, 1.0);
+    texCoord0 = UV0;
+    vertexColor = Color;
+}
+";
+        let read = |file: &str| match file {
+            "assets/example/shaders/core/tex.vsh" => Ok(simple_vsh.to_owned()),
+            "assets/example/shaders/core/tex.fsh" => Ok(textured_fsh.to_owned()),
+            "assets/minecraft/shaders/include/projection.glsl" => {
+                Ok(VANILLA_PROJECTION_INC.to_owned())
+            }
+            other => Err(format!("not found: {other}")),
+        };
+        let good = [pipeline("example:tex", "example:tex")
+            .vertex_shader(id("example:tex"))
+            .textured(PipelineTexture::Sprite(id("minecraft:block/stone")))];
+        let set = Pipelines::build(&good, 1, read).unwrap();
+        assert!(set.resolve(&id("example:tex")).is_ok());
+
+        // Without `.textured(...)`, Sampler0 is refused naming the fragment file.
+        let untextured_fsh = "\
+#version 330
+uniform sampler2D Sampler0;
+in vec2 texCoord0;
+in vec4 vertexColor;
+out vec4 fragColor;
+void main() {
+    fragColor = texture(Sampler0, texCoord0) * vertexColor;
+}
+";
+        let bad = [pipeline("example:untex", "example:untex").vertex_shader(id("example:tex"))];
+        let err = Pipelines::build(&bad, 1, |file| match file {
+            "assets/example/shaders/core/tex.vsh" => Ok(simple_vsh.to_owned()),
+            "assets/example/shaders/core/untex.fsh" => Ok(untextured_fsh.to_owned()),
+            "assets/minecraft/shaders/include/projection.glsl" => {
+                Ok(VANILLA_PROJECTION_INC.to_owned())
+            }
+            other => Err(format!("not found: {other}")),
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("assets/example/shaders/core/untex.fsh") && err.contains("Sampler0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn glsl_errors_locate_the_failing_stage_file_and_line() {
+        let broken_vsh = "\
+#version 330
+#include <minecraft:projection.glsl>
+in vec3 Position;
+void main() {
+    gl_Position = ProjMat * vec4(undefined_var, 1.0);
+}
+";
+        let ok_vsh = "\
+#version 330
+#include <minecraft:projection.glsl>
+in vec3 Position;
+out vec4 vertexColor;
+void main() {
+    gl_Position = ProjMat * vec4(Position, 1.0);
+    vertexColor = vec4(1.0);
+}
+";
+        let broken_fsh = "\
+#version 330
+in vec4 vertexColor;
+out vec4 fragColor;
+void main() {
+    fragColor = missing_symbol;
+}
+";
+        let read = |file: &str| match file {
+            "assets/example/shaders/core/bad_v.vsh" => Ok(broken_vsh.to_owned()),
+            "assets/example/shaders/core/ok.vsh" => Ok(ok_vsh.to_owned()),
+            "assets/example/shaders/core/bad_f.fsh" => Ok(broken_fsh.to_owned()),
+            "assets/example/shaders/core/ok.fsh" => Ok(GLSL_FSH.to_owned()),
+            "assets/minecraft/shaders/include/projection.glsl" => {
+                Ok(VANILLA_PROJECTION_INC.to_owned())
+            }
+            "assets/minecraft/shaders/include/dynamictransforms.glsl" => {
+                Ok(VANILLA_DYNAMIC_TRANSFORMS_INC.to_owned())
+            }
+            other => Err(format!("not found: {other}")),
+        };
+
+        let v_err = Pipelines::build(
+            &[pipeline("example:bad_v", "example:ok").vertex_shader(id("example:bad_v"))],
+            1,
+            read,
+        )
+        .unwrap_err();
+        assert!(
+            v_err.contains("assets/example/shaders/core/bad_v.vsh")
+                && v_err.contains("vertex shader")
+                && v_err.contains("line 5 ("),
+            "{v_err}"
+        );
+
+        let f_err = Pipelines::build(
+            &[pipeline("example:bad_f", "example:bad_f").vertex_shader(id("example:ok"))],
+            1,
+            read,
+        )
+        .unwrap_err();
+        assert!(
+            f_err.contains("assets/example/shaders/core/bad_f.fsh")
+                && f_err.contains("fragment shader")
+                && f_err.contains("line 5 ("),
+            "{f_err}"
+        );
+
+        let included = Pipelines::build(
+            &[pipeline("example:include", "example:bad_f").vertex_shader(id("example:ok"))],
+            1,
+            |path| match path {
+                "assets/example/shaders/core/bad_f.fsh" => Ok(broken_fsh.replace(
+                    "    fragColor = missing_symbol;",
+                    "#include <example:bad.glsl>",
+                )),
+                "assets/example/shaders/include/bad.glsl" => {
+                    Ok("// header\nfragColor = missing_symbol;".into())
+                }
+                _ => read(path),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            included.contains("assets/example/shaders/include/bad.glsl: line 2 ("),
+            "{included}"
+        );
+
+        // A helper taking `sampler2D` included above `uniform sampler2D Sampler0;` is moved past
+        // the declaration by `glsl_fixups`; errors inside the moved helper and after it in the
+        // stage file still report their original file and line.
+        let moved_stage = "\
+#version 330
+#include <example:shade.glsl>
+uniform sampler2D Sampler0;
+in vec4 vertexColor;
+out vec4 fragColor;
+void main() {
+    fragColor = shade(Sampler0, vertexColor.xy);
+}
+";
+        let moved_helper_err = Pipelines::build(
+            &[pipeline("example:moved_helper", "example:moved")
+                .vertex_shader(id("example:ok"))
+                .textured(PipelineTexture::Sprite(id("minecraft:block/stone")))],
+            1,
+            |path| match path {
+                "assets/example/shaders/core/moved.fsh" => Ok(moved_stage.to_owned()),
+                "assets/example/shaders/include/shade.glsl" => Ok("\
+vec4 shade(sampler2D s, vec2 uv) {
+    vec4 t = texture(s, uv);
+    return t + missing_in_helper;
+}"
+                .into()),
+                _ => read(path),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            moved_helper_err.contains("assets/example/shaders/include/shade.glsl: line 3 ("),
+            "{moved_helper_err}"
+        );
+
+        let after_moved_err = Pipelines::build(
+            &[pipeline("example:after_moved", "example:moved")
+                .vertex_shader(id("example:ok"))
+                .textured(PipelineTexture::Sprite(id("minecraft:block/stone")))],
+            1,
+            |path| match path {
+                "assets/example/shaders/core/moved.fsh" => Ok(moved_stage.replace(
+                    "    fragColor = shade(Sampler0, vertexColor.xy);",
+                    "    fragColor = shade(Sampler0, vertexColor.xy) + missing_in_stage;",
+                )),
+                "assets/example/shaders/include/shade.glsl" => Ok("\
+vec4 shade(sampler2D s, vec2 uv) {
+    vec4 t = texture(s, uv);
+    return t;
+}"
+                .into()),
+                _ => read(path),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            after_moved_err.contains("assets/example/shaders/core/moved.fsh")
+                && after_moved_err.contains("line 7 ("),
+            "{after_moved_err}"
+        );
+
+        // Optional broken GLSL pipeline resolves Invalid while a healthy one still resolves.
+        let mixed = [
+            pipeline("example:bad_opt", "example:bad_f")
+                .vertex_shader(id("example:ok"))
+                .optional(),
+            pipeline("example:wgsl_ok", "example:glow"),
+        ];
+        let set = Pipelines::build(&mixed, 2, |file| match file {
+            "assets/example/shaders/pipeline/glow.wgsl" => Ok(GLOW.to_owned()),
+            other => read(other),
+        })
+        .unwrap();
+        assert_eq!(
+            set.resolve(&id("example:bad_opt")),
+            Err(RenderPipelineError::Invalid)
+        );
+        assert!(set.resolve(&id("example:wgsl_ok")).is_ok());
     }
 }

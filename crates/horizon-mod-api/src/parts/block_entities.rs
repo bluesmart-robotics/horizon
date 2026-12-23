@@ -448,12 +448,7 @@ pub mod tests {
         impl BlockPart for Rotor {}
         #[mod_api::horizon_part]
         impl BlockEntityPart for Rotor {
-            fn block_entity_submit(
-                &self,
-                _: &dyn ClientHost,
-                _: &mut BlockEntitySubmitEvent<'_>,
-            ) {
-            }
+            fn block_entity_submit(&self, _: &dyn ClientHost, _: &mut BlockEntitySubmitEvent<'_>) {}
         }
         struct Machine(&'static str, &'static str);
         #[mod_api::__subscriptions]
@@ -465,9 +460,8 @@ pub mod tests {
         }
         // Another test may have installed parts with tags: a dispatch must run on a game thread.
         mark_game_thread();
-        let listens = |block| {
-            crate::__private::block_entity_listens(HookId::BlockEntitySubmit, block)
-        };
+        let listens =
+            |block| crate::__private::block_entity_listens(HookId::BlockEntitySubmit, block);
         let install = |kind: &'static str, block: &'static str| {
             let mods: Mods = vec![ModEntry::new("test", Box::new(Machine(kind, block)))].into();
             crate::__private::install(mods.clone());
@@ -485,8 +479,14 @@ pub mod tests {
             "the part does not subscribe to the bounds hook"
         );
         install("shutter", "test:other");
-        assert!(!listens("test:casing"), "the reinstalled table no longer draws it");
-        assert!(listens("test:other"), "the reinstalled table draws its block");
+        assert!(
+            !listens("test:casing"),
+            "the reinstalled table no longer draws it"
+        );
+        assert!(
+            listens("test:other"),
+            "the reinstalled table draws its block"
+        );
     }
 
     /// A part that ticks without any part answering `block_entity_ticks` for its block is
@@ -498,8 +498,7 @@ pub mod tests {
         impl BlockPart for Quiet {}
         #[mod_api::horizon_part]
         impl BlockEntityPart for Quiet {
-            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {
-            }
+            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {}
         }
         struct Loud;
         #[mod_api::horizon_part]
@@ -509,8 +508,7 @@ pub mod tests {
             fn block_entity_ticks(&self, _: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
                 event.ticks = true;
             }
-            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {
-            }
+            fn block_entity_tick(&self, _: &mut dyn ServerHost, _: &mut BlockEntityTickEvent<'_>) {}
         }
         let mut r = super::PartRegistrar::new("test");
         let quiet = (&mut r as &mut dyn Registrar)
@@ -669,6 +667,30 @@ impl BlockEntitiesRegistrar for PartRegistrar {
         before_game: bool,
         provider: BlockProviderOf,
     ) {
+        self.register_block_entity_provider(name, kind, before_game, provider, None);
+    }
+
+    fn discoverable_block_entity_capability(
+        &mut self,
+        name: &'static str,
+        kind: &crate::BlockEntityTypeKey,
+        before_game: bool,
+        provider: BlockProviderOf,
+        discovery: Arc<dyn crate::BlockCapabilityDiscovery>,
+    ) {
+        self.register_block_entity_provider(name, kind, before_game, provider, Some(discovery));
+    }
+}
+
+impl PartRegistrar {
+    fn register_block_entity_provider(
+        &mut self,
+        name: &'static str,
+        kind: &crate::BlockEntityTypeKey,
+        before_game: bool,
+        provider: BlockProviderOf,
+        discovery: Option<Arc<dyn crate::BlockCapabilityDiscovery>>,
+    ) {
         self.capability(
             |p| &mut p.capabilities,
             Some(|p| &p.block_capabilities),
@@ -678,7 +700,7 @@ impl BlockEntitiesRegistrar for PartRegistrar {
             {
                 let handler =
                     mod_vocab::__private::parts_installation::block_provider_handler(&provider);
-                (provider, handler)
+                (provider, handler, discovery)
             },
         );
     }

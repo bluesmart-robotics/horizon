@@ -14,6 +14,7 @@ pub use generated::{
 pub use horizon_client_render::render_slots::celestial_sky::{
     CelestialDrawError, CelestialSky, CelestialVertex, MAX_CELESTIAL_TRIANGLES,
 };
+pub use horizon_client_render::render_slots::upscale::NativeUpscale;
 pub use horizon_client_render::render_slots::vulkan_device::{
     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
     device_handles as vulkan_device_handles, granted_extensions as vulkan_granted_extensions,
@@ -103,6 +104,8 @@ pub struct WorldDrawn<'a> {
     /// that should sit in the same light: the fog's colour and distances, the sun's and moon's
     /// directions (with a shader pack's `sunPathRotation`), the light's colours, under water.
     pub look: WorldLook,
+    /// Whether a shader pack drew this world frame.
+    pub shader_pack_active: bool,
 }
 
 /// The block sprite arrays ([`WorldDrawn::block_sprites`]): each texture a whole square layer,
@@ -447,6 +450,20 @@ pub fn celestial_sky(sky: &mut CelestialSky<'_>) {
     let _ = sky;
 }
 
+/// Replace Horizon's temporal upscaler for a frame (see [`NativeUpscale`]).
+///
+/// Runs only when Horizon's TAA pass is active (not on the title screen, under `shaders/` packs,
+/// or under native packs with `engine_resolve = false`). Record GPU commands onto
+/// [`NativeUpscale::encoder`] without calling `queue.submit` mid-frame.
+/// Call [`NativeUpscale::mark_handled`] when the mod wrote [`NativeUpscale::output`] (and
+/// optionally [`NativeUpscale::skip_sharpen`] to suppress Horizon's post-upscale sharpen pass);
+/// leave it unmarked to fall back to Horizon's built-in upscaler for that frame.
+#[inline(never)]
+#[horizon_mod_api_macros::replaceable]
+pub fn native_upscale(frame: &mut NativeUpscale<'_>) {
+    let _ = frame;
+}
+
 /// Whether a mixin replaced [`vulkan_device_request`].
 pub fn vulkan_device_request_hooked() -> bool {
     replaced!(vulkan_device_request)
@@ -467,6 +484,7 @@ pub use horizon_client_render::render_slots::WorldLook;
 pub fn install() {
     use horizon_client_render::render_slots as engine;
     engine::celestial_sky::install(|| replaced!(celestial_sky).then_some(celestial_sky));
+    engine::upscale::install(|| replaced!(native_upscale).then_some(native_upscale));
     engine::vulkan_device::install(|| {
         replaced!(vulkan_device_request).then_some(vulkan_device_request)
     });
@@ -498,6 +516,7 @@ pub fn install() {
                     filtered: v.block_sprites.filtered,
                 },
                 look: v.look,
+                shader_pack_active: v.shader_pack_active,
             })
         },
         hand_drawn: |v| {

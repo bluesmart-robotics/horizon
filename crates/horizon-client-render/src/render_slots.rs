@@ -7,6 +7,8 @@ use glam::{DVec3, Mat4, Vec3};
 use std::sync::OnceLock;
 
 pub mod celestial_sky;
+pub mod upscale;
+pub use upscale::NativeUpscale;
 pub mod vulkan_device;
 pub use vulkan_device::{
     PickAdapterFn, VulkanDeviceHandles, VulkanDeviceRequest, VulkanGranted, VulkanTextureHandle,
@@ -31,6 +33,7 @@ pub struct WorldDrawn<'a> {
     pub quad_indices: &'a wgpu::Buffer,
     pub block_sprites: BlockSpriteArrays<'a>,
     pub look: WorldLook,
+    pub shader_pack_active: bool,
 }
 /// The sky, fog, light and water the frame was drawn under: the environment values the world's
 /// shaders (and a shader pack's uniforms) are built from, for a mod pass that should match them.

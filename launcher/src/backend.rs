@@ -8,9 +8,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+pub mod prepare_job;
 mod prepare_store;
 use prepare_store::{prepare_minecraft_dir, OwnerDownload, PrepareMinecraft};
 
@@ -1083,7 +1084,7 @@ fn short_path(path: &Path) -> Option<PathBuf> {
     (got != 0 && got < need).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..got])))
 }
 
-fn versions_dir() -> PathBuf {
+pub(crate) fn versions_dir() -> PathBuf {
     data_dir().join("versions")
 }
 
@@ -1178,6 +1179,16 @@ fn installed_checked_in(versions: &Path) -> Result<Vec<String>, String> {
     let mut tags = read().map_err(|e| format!("{}: {e}", versions.display()))?;
     newest_first(&mut tags, crate::nightly::published_at);
     Ok(tags)
+}
+
+/// `installed` with `tag` too, in the order [`installed`] will list them, and whether that order is
+/// certain ([`newest_first`]).
+pub(crate) fn installed_with(mut installed: Vec<String>, tag: &str) -> (Vec<String>, bool) {
+    if !installed.iter().any(|t| t == tag) {
+        installed.push(tag.to_owned());
+    }
+    let certain = newest_first(&mut installed, crate::nightly::published_at);
+    (installed, certain)
 }
 
 /// Sorts `tags` newest first: by [`release_order`], then Nightlies of one day by when they came
@@ -1328,7 +1339,8 @@ fn pinned_file(
 /// it by the current release keys), checks it and unpacks it; `progress` gets the fraction done.
 pub fn install(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
     crate::launcher_log::info("Install: resolving the game build");
-    let result = install_release(release, progress);
+    let result = crate::held_update::before_install(&release.tag)
+        .and_then(|()| install_release(release, progress));
     crate::launcher_log::outcome("Install game build", result.is_ok());
     result
 }
@@ -1392,7 +1404,7 @@ fn listed_asset<'a>(
 }
 
 mod developer_play;
-pub use developer_play::client_as;
+pub use developer_play::{client_as, client_as_with_recheck};
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
@@ -1450,7 +1462,9 @@ fn disk_use_in(dir: &Path) -> u64 {
                 Ok(t) if t.is_dir() => size(&e.path()),
                 // `fs::metadata` follows the link (a file link counts its
                 // target); `file_type` above is what stops the recursion.
-                Ok(_) => fs::metadata(e.path()).map_or(0, |m| m.len()),
+                Ok(t) if t.is_symlink() => fs::metadata(e.path()).map_or(0, |m| m.len()),
+                // Windows already returned this metadata with the directory entry.
+                Ok(_) => e.metadata().map_or(0, |m| m.len()),
                 Err(_) => 0,
             })
             .sum()
@@ -1482,6 +1496,15 @@ pub fn resources(tag: &str) -> PathBuf {
 /// this one, or [`is_prepared`] would never see the files.
 pub fn prepared_in(tag: &str) -> String {
     crate::native_mods::about(tag).map_or_else(|| tag.to_owned(), |about| about.base)
+}
+
+/// The version `prepare --version <tag>` prepares, and the native build it prepares it for when
+/// they differ: a native build reads its base's prepared files ([prepared_in]), so preparing the
+/// build prepares the base, and the command names both.
+pub fn prepare_target(tag: &str) -> (String, Option<String>) {
+    let prepared = prepared_in(tag);
+    let native = (prepared != tag).then(|| tag.to_owned());
+    (prepared, native)
 }
 
 fn resources_at(dir: &Path) -> PathBuf {
@@ -1597,7 +1620,7 @@ pub fn forget_prepared() {
 /// document and no top-level table a killed preparation or an interrupted
 /// copy left empty. Such a folder used to count as prepared, so Play started
 /// the game on it and the loader crashed on the empty file.
-fn prepared_at(resources: &Path) -> bool {
+pub(crate) fn prepared_at(resources: &Path) -> bool {
     if read_json(&resources.join(RESOURCES_MANIFEST)).is_none() {
         return false;
     }
@@ -1850,10 +1873,18 @@ pub(crate) fn copy_dir_except(from: &Path, to: &Path, skip: Option<&Path>) -> st
 fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
     let target = versions.join(tag);
     let to = resources_at(&target);
+    let version = game_version_at(&target);
+    // The staging folders killed copies left beside it, from earlier starts: removed, so they
+    // neither pile up nor make the next copy start beside one. A copy still running is left be.
+    let copying = sweep_copy_partials(to.parent().unwrap_or(&to), &version, process_alive);
+    // A native build reads its base's prepared files (`resources`): its own folder is never
+    // opened, so copying into it would only repeat every start until one copy finishes.
+    if crate::native_mods::is_native(tag) || copying {
+        return None;
+    }
     if to.join(RESOURCES_MANIFEST).exists() {
         return None;
     }
-    let version = game_version_at(&target);
     for other in installed_in(versions).into_iter().filter(|t| t != tag) {
         let source = versions.join(&other);
         if game_version_at(&source) != version {
@@ -1875,6 +1906,56 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
         static COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let partial = to.with_file_name(format!(".{version}.partial-{}-{n}", std::process::id()));
+        let lock = partial.with_file_name(format!(
+            "{}.lock",
+            partial.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if let Some(parent) = to.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return None;
+            }
+        }
+        // Held for the copy's lifetime, so a sweep tells this copy from a killed one by its
+        // lock, not by its pid (which another process may reuse). Skip the copy if the lock
+        // cannot be taken rather than proceeding unlocked.
+        let Ok(held) = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock)
+        else {
+            return None;
+        };
+        if held.try_lock().is_err() {
+            return None;
+        }
+        // Removed however this copy ends, a panic included: a failed copy never stays behind.
+        struct RemoveOnDrop {
+            partial: PathBuf,
+            lock: PathBuf,
+            held: Option<fs::File>,
+        }
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.partial);
+                #[cfg(unix)]
+                {
+                    let _ = fs::remove_file(&self.lock);
+                    self.held.take();
+                }
+                #[cfg(not(unix))]
+                {
+                    // Closed first: Windows refuses to remove a file still open.
+                    self.held.take();
+                    let _ = fs::remove_file(&self.lock);
+                }
+            }
+        }
+        let _staged = RemoveOnDrop {
+            partial: partial.clone(),
+            lock,
+            held: Some(held),
+        };
         let _ = fs::remove_dir_all(&partial);
         // Without the data file: it names its own root, so the copy could not use it.
         let data_file = from.join(prepared_files::FILE_NAME);
@@ -1885,7 +1966,6 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
             let _ = fs::remove_dir_all(&to);
             fs::rename(&partial, &to).map(|_| true)
         });
-        let _ = fs::remove_dir_all(&partial);
         match copied {
             Ok(true) => return Some(other),
             Ok(false) => return None,
@@ -1893,6 +1973,68 @@ fn reuse_prepared(versions: &Path, tag: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Removes the staging folders a killed copy of `version`'s resources left beside it
+/// (`.<version>.partial-<pid>-<n>` and any orphaned `.lock` files), whose copy is gone. Returns
+/// whether a copy of a running process is there, which this start leaves alone.
+fn sweep_copy_partials(parent: &Path, version: &str, alive: impl Fn(u32) -> bool) -> bool {
+    let prefix = format!(".{version}.partial-");
+    let mut partials = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let stem = name.strip_suffix(".lock").unwrap_or(&name);
+        partials.insert(stem.to_owned());
+    }
+    let mut running = false;
+    for name in partials {
+        let rest = &name[prefix.len()..];
+        let partial = parent.join(&name);
+        let lock = parent.join(format!("{name}.lock"));
+        // A copy holds its lock file while it runs; a killed copy's is free. One from an older
+        // launcher has none, and its pid is all there is to go on.
+        match fs::File::open(&lock) {
+            Ok(file) => {
+                if file.try_lock().is_err() {
+                    running = true;
+                    continue;
+                }
+                // Keep the lock held while removing the staging folder so a new copy with a
+                // recycled pid and counter cannot recreate it in the gap.
+                let _ = fs::remove_dir_all(&partial);
+                #[cfg(unix)]
+                {
+                    let _ = fs::remove_file(&lock);
+                    drop(file);
+                }
+                #[cfg(not(unix))]
+                {
+                    // Closed first: Windows refuses to remove a file still open.
+                    drop(file);
+                    let _ = fs::remove_file(&lock);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let copying = rest
+                    .split('-')
+                    .next()
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(&alive);
+                if copying {
+                    running = true;
+                } else {
+                    let _ = fs::remove_dir_all(&partial);
+                }
+            }
+            Err(_) => {
+                running = true;
+            }
+        }
+    }
+    running
 }
 
 /// What an install does once its folder is in place (an imported build's too, `build_import`):
@@ -2109,9 +2251,10 @@ fn refill_own_store(tag: &str) {
     else {
         return;
     };
-    let fetch = crate::downloads::install_metadata;
+    let cancel = AtomicBool::new(false);
+    let fetch = |url: &str| crate::downloads::install_metadata_with(url, &cancel);
     if let Err(e) =
-        download_for_owner(&pins, &own, &fetch, &|line| eprintln!("{line}")).into_result()
+        download_for_owner(&pins, &own, &fetch, &cancel, &|line| eprintln!("{line}")).into_result()
     {
         eprintln!("{tag}: the missing assets were not downloaded: {e}");
     }
@@ -2215,31 +2358,17 @@ pub fn default_minecraft_dir() -> Option<PathBuf> {
         .find(|dir| dir.is_dir())
 }
 
-fn found(program: &str, arg: &str) -> bool {
-    crate::process::command(program)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-}
-
-fn python() -> Option<&'static str> {
+fn python(stop: &prepare_job::Stop<'_>) -> Option<&'static str> {
     let candidates: &[&'static str] = if cfg!(windows) {
         &["py", "python"]
     } else {
         &["python3", "python"]
     };
-    candidates.iter().copied().find(|p| found(p, "--version"))
-}
-
-/// How a version's resources are prepared.
-pub enum Preparer {
-    /// horizon-prepare, linked into the launcher: the version ships the same preparer sources.
-    InProcess(prepare::Options),
-    /// The version's own preparer: its horizon-prepare binary when its sources differ from the
-    /// launcher's (a newer or older release), or the Python script of versions made before it.
-    Process(Command),
+    candidates.iter().copied().find(|p| {
+        let mut cmd = crate::process::command(p);
+        cmd.arg("--version");
+        prepare_job::execute(cmd, Some(&mut |_, _| {}), stop).is_ok()
+    })
 }
 
 /// The version's horizon-prepare binary, when it ships one.
@@ -2259,11 +2388,13 @@ fn download_for_owner(
     pins: &sources::Pins,
     dir: &Path,
     fetch: sources::Fetch,
+    cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it (`launch`), not only the one that plays.
-    let pass = account::launch(
+    // Any account that owns the game may download it, not only the one that plays; a kept
+    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+    let pass = account::launch_fresh(
         &account::Endpoints::live(),
         account::client_id().as_deref(),
         account::store(),
@@ -2273,7 +2404,8 @@ fn download_for_owner(
         log(format!("Horizon: the accounts are not saved: {e}"));
     }
     let verified = matches!(pass, Ok(account::Launch { owner: Some(_), .. }));
-    match download_for(pins, dir, pass, !accounts.accounts.is_empty(), fetch, log) {
+    let signed_in = !accounts.accounts.is_empty();
+    match download_for(pins, dir, pass, signed_in, fetch, cancel, log) {
         Ok(()) => OwnerDownload::Ok,
         Err(e) if verified => OwnerDownload::Failed(e),
         Err(e) => OwnerDownload::Unavailable(e),
@@ -2291,7 +2423,7 @@ pub fn download_version_for_owner(
     let dir = data_dir().join("minecraft");
     let fetch = crate::downloads::install_metadata;
     let pins = sources::Pins::for_version(id, manifest_sha1);
-    download_for_owner(&pins, &dir, &fetch, log)
+    download_for_owner(&pins, &dir, &fetch, &mojang::CANCEL, log)
         .into_result()
         .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
     Ok(dir)
@@ -2400,6 +2532,7 @@ fn download_for(
     pass: Result<account::Launch, account::NoOwner>,
     signed_in: bool,
     fetch: sources::Fetch,
+    cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> Result<(), String> {
     let v = &pins.version;
@@ -2417,9 +2550,9 @@ fn download_for(
                 sources::Os::MacOs => "osx",
                 sources::Os::Windows => "windows",
             };
-            mojang::download_http(pins, dir, os, mojang::JOBS, fetch, &mojang::CANCEL, log).map_err(|e| {
-                format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
-            })
+             mojang::download_http(pins, dir, os, mojang::JOBS, fetch, cancel, log).map_err(|e| {
+                 format!("\n  • Horizon tried to download {v} from Mojang for {name}, but: {e}")
+             })
         }
         // An owner by its last answer, who can't be asked now.
         Ok(pass) => Err(format!(
@@ -2457,13 +2590,12 @@ fn java(
     games: &[PathBuf],
     manifest: &Path,
     log: &dyn Fn(String),
+    stop: &prepare_job::Stop<'_>,
 ) -> Result<PathBuf, String> {
-    let find = if compiler {
-        prepare::java::find
-    } else {
-        prepare::java::find_runtime
+    let find = |homes: &[PathBuf]| {
+        prepare::java::find_with_probe(major, homes, compiler, &|cmd| prepare_job::probe(cmd, stop))
     };
-    if let Ok(jdk) = find(major, &[]) {
+    if let Ok(jdk) = find(&[]) {
         return Ok(jdk.home());
     }
     let mut runtimes: Vec<PathBuf> = Vec::new();
@@ -2475,10 +2607,13 @@ fn java(
             runtimes.push(home);
         }
     }
-    let missing = match find(major, &runtimes) {
+    let missing = match find(&runtimes) {
         Ok(jdk) => return Ok(jdk.home()),
         Err(e) => e,
     };
+    if stop.requested() {
+        return Err(prepare_job::cancelled());
+    }
     let component = read_json(manifest)
         .and_then(|json| json["javaVersion"]["component"].as_str().map(String::from))
         .ok_or_else(|| missing.clone())?;
@@ -2489,15 +2624,16 @@ fn java(
             "{missing}\n  • Minecraft's own Java from Mojang needs glibc ({GLIBC_LOADER} is missing; on NixOS, enable programs.nix-ld), so install compatible Java instead."
         ));
     }
-    let fetch = crate::downloads::install_metadata;
+    let cancel = stop.downloads();
+    let fetch = |url: &str| crate::downloads::install_metadata_with(url, cancel);
     let runtime = data_dir().join("minecraft").join("runtime");
-    let home = mojang::java_runtime_http(&component, &runtime, mojang::JOBS, &fetch, &mojang::CANCEL, log)
+    let home = mojang::java_runtime_http(&component, &runtime, mojang::JOBS, &fetch, cancel, log)
         .map_err(|e| {
         format!("{missing}\n  • Horizon also tried to download Minecraft's own Java from Mojang, but: {e}")
     })?;
     // On macOS the download's Java home is inside its jre.bundle (#17894).
     let home = prepare::java::runtime_home(&home).unwrap_or(home);
-    find(major, &[home]).map(|jdk| jdk.home())
+    find(&[home]).map(|jdk| jdk.home())
 }
 
 /// The dynamic loader glibc programs on x86-64 Linux start through.
@@ -2598,12 +2734,13 @@ pub fn prepare_offers_mojang() -> bool {
 /// Java (and Python, for versions before horizon-prepare). Also returns the Minecraft folder
 /// to prepare from: `minecraft`, or the files another launcher keeps, linked into the official
 /// launcher's layout (sources.rs).
-pub fn preparer(
+fn preparer(
     tag: &str,
     minecraft: &Path,
     from: MinecraftFrom,
     log: &dyn Fn(String),
-) -> Result<(Preparer, PathBuf), String> {
+    stop: &prepare_job::Stop<'_>,
+) -> Result<(Command, PathBuf), String> {
     set_prepare_step(PrepareStep::Files);
     // Deleted while the window was open: never the folder's OS error from the steps below.
     if !is_installed(tag) {
@@ -2618,6 +2755,7 @@ pub fn preparer(
     let pins = read_json(&dir.join("research-lock.json"))
         .and_then(|lock| sources::Pins::read(&lock))
         .ok_or("The version's research-lock.json doesn't pin the Minecraft files")?;
+    let cancel = stop.downloads();
     let minecraft = {
         let own = data_dir().join("minecraft");
         let mut known = vec![("Horizon's own download", own.clone())];
@@ -2626,7 +2764,7 @@ pub fn preparer(
                 .map(|f| sources::known_folders(sources::Os::current(), &f))
                 .unwrap_or_default(),
         );
-        let fetch = crate::downloads::install_metadata;
+        let fetch = |url: &str| crate::downloads::install_metadata_with(url, cancel);
         let linked = data_dir().join(sources::LINKED);
         // Reused game files need only the assets: a folder missing libraries still has them.
         // Otherwise a library this version already imported needn't be in the folder.
@@ -2644,7 +2782,7 @@ pub fn preparer(
                 from,
             },
             &fetch,
-            &download_for_owner,
+            &|pins, dir, fetch, log| download_for_owner(pins, dir, fetch, cancel, log),
             log,
         )?
     };
@@ -2655,7 +2793,7 @@ pub fn preparer(
     let binary = preparer_binary(&dir);
     let python = match binary {
         Some(_) => None,
-        None => Some(python().ok_or(
+        None => Some(python(stop).ok_or(
             "This version prepares with Python: Python 3.10 or newer is needed. Install it, or pick a newer version.",
         )?),
     };
@@ -2683,6 +2821,7 @@ pub fn preparer(
         &games,
         &manifest,
         log,
+        stop,
     )?;
     let jar = data_dir()
         .join("server-jars")
@@ -2716,23 +2855,19 @@ pub fn preparer(
             "Checking and downloading the {version} server jar from Mojang"
         ));
         let http = crate::downloads::shared()?.session();
-        crate::downloads::run(http.download(&artifact, &mojang::CANCEL))?;
+        crate::downloads::run(http.download(&artifact, cancel))?;
     }
 
     if let Some(binary) = binary {
         if prepare::sources_sha256(&dir.join(PREPARER_CRATE)).as_deref()
             == Some(prepare::SOURCES_SHA256)
         {
-            let options = prepare::Options {
-                root: dir,
-                import: !reused,
-                minecraft_dir: Some(minecraft.clone()),
-                server_jar: (!reused).then_some(jar),
-                java_home: Some(java_home.clone()),
-                inputs: Default::default(),
-                output: None,
-            };
-            return Ok((Preparer::InProcess(options), minecraft));
+            let mut cmd = prepare_job::linked(&dir, &minecraft)?;
+            cmd.arg(java_home);
+            if !reused {
+                cmd.arg(jar);
+            }
+            return Ok((cmd, minecraft));
         }
         let mut cmd = Command::new(binary);
         with_java(&mut cmd, &java_home);
@@ -2741,7 +2876,7 @@ pub fn preparer(
             cmd.args(["--prepare", "--server-jar"]).arg(&jar);
         }
         cmd.arg("--minecraft-dir").arg(&minecraft);
-        return Ok((Preparer::Process(cmd), minecraft));
+        return Ok((cmd, minecraft));
     }
     let mut cmd = Command::new(python.unwrap());
     with_java(&mut cmd, &java_home);
@@ -2751,7 +2886,7 @@ pub fn preparer(
         cmd.args(["--prepare", "--server-jar"]).arg(&jar);
     }
     cmd.arg("--minecraft-dir").arg(&minecraft);
-    Ok((Preparer::Process(cmd), minecraft))
+    Ok((cmd, minecraft))
 }
 
 /// Copies the pinned version's sounds from the player's own launcher install into the version's
@@ -2759,57 +2894,72 @@ pub fn preparer(
 /// install without them is a line in the log, never a failed preparation. The version's own
 /// preparer does it when it is not the launcher's and knows how; versions from before it read
 /// the sounds where the launcher's preparer puts them.
-pub fn sounds(tag: &str, minecraft: &Path, log: &dyn Fn(String)) {
+fn sounds(tag: &str, minecraft: &Path, log: &dyn Fn(String), stop: &prepare_job::Stop<'_>) {
     let dir = version_dir(tag);
     let own = prepare::sources_sha256(&dir.join(PREPARER_CRATE)).as_deref()
         == Some(prepare::SOURCES_SHA256);
     let binary = preparer_binary(&dir).filter(|binary| {
-        !own && crate::process::command(binary)
-            .arg("--help")
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("horizon-prepare sounds"))
+        if own {
+            return false;
+        }
+        let mut cmd = crate::process::command(binary);
+        cmd.arg("--help");
+        let mut supported = false;
+        let mut check = |stderr: bool, line: String| {
+            supported |= !stderr && line.contains("horizon-prepare sounds");
+        };
+        prepare_job::execute(cmd, Some(&mut check), stop).is_ok() && supported
     });
+    if stop.requested() {
+        return;
+    }
     set_prepare_step(PrepareStep::Sounds);
     log("Copying the sounds from your Minecraft install".into());
-    let result = match binary {
-        Some(binary) => crate::process::command(binary)
-            .current_dir(&dir)
-            .arg("sounds")
-            .arg("--root")
-            .arg(&dir)
-            .arg("--minecraft-dir")
-            .arg(minecraft)
-            .output()
-            .map_err(|e| e.to_string())
-            .and_then(|o| {
-                let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-                for line in text(&o.stdout).lines() {
-                    log(line.to_string());
-                }
-                match o.status.success() {
-                    true => Ok(()),
-                    false => Err(text(&o.stderr).trim_start_matches("error: ").to_string()),
-                }
-            }),
-        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            prepare::sounds(&dir, Some(minecraft), &|line| log(line.to_string()))
-        }))
-        .unwrap_or_else(|_| Err("The sound copy stopped unexpectedly".into()))
-        .map(|_| ()),
+    let command = match binary {
+        Some(binary) => {
+            let mut cmd = crate::process::command(binary);
+            cmd.current_dir(&dir)
+                .arg("sounds")
+                .arg("--root")
+                .arg(&dir)
+                .arg("--minecraft-dir")
+                .arg(minecraft);
+            Ok(cmd)
+        }
+        None => prepare_job::linked(&dir, minecraft),
     };
+    let result = command.and_then(|cmd| run_sounds(cmd, log, stop));
     if let Err(e) = result {
-        log(format!("No sound (the game will be silent): {e}"));
+        if !stop.requested() {
+            log(format!("No sound (the game will be silent): {e}"));
+        }
     }
 }
 
-/// Runs `Preparer::InProcess` on this thread, each progress line to `log`. A panic is an
-/// error like any other, so the window never waits on a preparation that died.
-pub fn prepare_in_process(options: &prepare::Options, log: &dyn Fn(String)) -> Result<(), String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        prepare::prepare(options, &|line| log(line.to_string()))
-    }))
-    .unwrap_or_else(|_| Err("The preparation stopped unexpectedly".into()))
-    .map(|_| ())
+fn run_sounds(
+    cmd: Command,
+    log: &dyn Fn(String),
+    stop: &prepare_job::Stop<'_>,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let mut error_bytes = 0usize;
+    let mut read = |stderr, line: String| {
+        if stderr {
+            if error_bytes < 64 * 1024 {
+                error_bytes += line.len() + 1;
+                errors.push(line);
+            }
+        } else {
+            log(line);
+        }
+    };
+    let status = prepare_job::execute(cmd, Some(&mut read), stop)?;
+    if status.success() {
+        Ok(())
+    } else {
+        let text = errors.join("\n");
+        Err(text.trim().trim_start_matches("error: ").to_string())
+    }
 }
 
 /// Where the game keeps saves and options.txt: `HORIZON_HOME`, else `horizon` in the platform's
@@ -3901,6 +4051,11 @@ pub fn client(tag: &str) -> Result<Command, String> {
     client_as(tag, None)
 }
 
+/// [`client`] with the account to recheck once the game runs ([`client_as_with_recheck`]).
+pub fn client_with_recheck(tag: &str) -> Result<(Command, Option<String>), String> {
+    client_as_with_recheck(tag, None)
+}
+
 /// What the command line adds to a refusal to play for want of an account.
 pub const SIGN_IN_HINT: &str = "Sign in with `horizon-launcher account sign-in`.";
 
@@ -4075,10 +4230,18 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 
 /// Load the game's release list and both update kinds from the same snapshot. A list error
 /// reaches both.
+/// `fresh`: the bases are asked now, never the list read in the last [`FRESH`] (the Versions
+/// page's Refresh).
 pub fn releases_and_updates(
+    fresh: bool,
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    releases_and_updates_with(
+        || release_list_with(fresh),
+        installed,
+        launcher_releases_in,
+        on_releases,
+    )
 }
 
 fn releases_and_updates_with(
@@ -4128,7 +4291,7 @@ fn architecture_update(releases: &[Release], installed: &[String]) -> Option<Rel
 
 /// A release-list check for both kinds of update.
 pub fn check_updates() -> Result<Updates, String> {
-    releases_and_updates(|_| {})
+    releases_and_updates(false, |_| {})
 }
 
 mod update_selection;
@@ -4154,9 +4317,11 @@ fn install_tag_with(
     let target = if as_update {
         None
     } else {
-        let id = Settings::load_checked()?
+        let settings = Settings::load_checked()?;
+        let id = settings
             .instance
-            .unwrap_or_else(|| crate::instances::DEFAULT.into());
+            .clone()
+            .unwrap_or_else(|| crate::instances::selected_with(&settings).id);
         Some(crate::instances::manual_install_target(id)?)
     };
     let releases = releases()?;
@@ -5100,6 +5265,7 @@ pub fn restart() -> String {
 /// [`restart`], marked as the restart for links.json's `min_launcher` when `for_minimum`
 /// (`update_handoff::MIN_RESTARTED_ENV`).
 pub fn restart_with(for_minimum: bool) -> String {
+    prepare_job::stop_on_quit();
     let target = update_target();
     let mut cmd = restart_command(&target, std::env::args_os().skip(1), for_minimum);
     #[cfg(unix)]
@@ -5147,52 +5313,18 @@ pub struct Running {
 }
 
 pub use crate::run_leases::control::startup_cleanup;
-pub use play_log::{prepare_command, RuntimeGuard};
+pub use play_log::{prepare_command, starting, RuntimeGuard};
 
 /// Spawn a terminal-attached game through the same lifetime protocol as GUI launches.
 pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     crate::run_leases::spawn(cmd, false)
 }
 
-pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String> {
-    let (mut cmd, mut runtime) = prepare_command(cmd)?;
-    if let Some(warning) = runtime.warning.take() {
-        let _ = tx.send(Msg::Line(job, warning));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    crate::process::hide_console(&mut cmd);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let direct = job == Job::Client && crate::refusals::runs_horizon_directly(&cmd);
-    let mut child = play_log::spawn(&mut cmd)?;
-    let stdin = child.stdin.take();
-    let out = child
-        .stdout
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let err = child
-        .stderr
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let streams: Vec<Box<dyn Read + Send>> = [out, err].into_iter().flatten().collect();
-    let child = Arc::new(Mutex::new(child));
-    let leases_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    process_output::monitor_process(
-        child.clone(),
-        streams,
-        process_output::MonitorConfig::new(job, direct, leases_refused.clone(), Some(runtime), tx),
-    );
-    Ok(Running {
-        child,
-        stdin,
-        leases_refused,
-    })
-}
+mod game_start;
+pub use game_start::{
+    hand_over, has_started, spawn, stage, start_game, stop_start, stop_unless_started,
+    take_late_stop, Launched, RunFolder, Started,
+};
 
 mod settings;
 pub use settings::{Appearance, Settings, WhilePlaying};
@@ -5204,6 +5336,7 @@ mod java_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_lock::poison_lock;
 
     #[test]
     fn disk_use_does_not_recurse_through_links() {
@@ -5226,6 +5359,13 @@ mod tests {
         if file_link(dir.join("a.txt"), dir.join("filelink")).is_ok() {
             expected += 100;
         }
+        // A dangling link counts 0 (`fs::metadata` on it fails, like a
+        // missing file), so creating one must not change the total. If the
+        // symlink arm ever dropped to entry metadata, this would count the
+        // target-name length instead and fail here.
+        let broken = file_link(dir.join("missing-target"), dir.join("brokenlink"));
+        // Windows refuses links without Developer Mode or admin rights.
+        assert!(cfg!(windows) || broken.is_ok(), "{broken:?}");
         if dir_link(dir.clone(), dir.join("cycle")).is_ok() {
             expected += fs::metadata(&dir).unwrap().len();
         }
@@ -5625,31 +5765,38 @@ mod tests {
         ))
     }
 
+    /// Run each removal in a child with its own launcher directories. Only the child gets the root.
+    fn removal_test_root(key: &str, test: &str) -> Option<std::ffi::OsString> {
+        if let Some(root) = std::env::var_os(key) {
+            return Some(root);
+        }
+        let root = tempfile::tempdir().unwrap();
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env(key, root.path())
+            .env("HORIZON_LAUNCHER_HOME", root.path())
+            .env("HORIZON_HOME", root.path().join("home"))
+            .env("XDG_DATA_HOME", root.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
+            .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
+            .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
+            .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
+            .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+            .env("HORIZON_NO_AUDIO", "1")
+            .status()
+            .unwrap()
+            .success());
+        None
+    }
+
     #[test]
     #[cfg(windows)]
     fn failed_removal_is_incomplete_and_can_be_retried() {
         use std::os::windows::fs::OpenOptionsExt;
-        let Some(root) = std::env::var_os("REMOVE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::failed_removal_is_incomplete_and_can_be_retried"
-                ])
-                .env("REMOVE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "REMOVE_TEST_ROOT",
+            "backend::tests::failed_removal_is_incomplete_and_can_be_retried",
+        ) else {
             return;
         };
         let versions = PathBuf::from(root).join("versions");
@@ -5687,27 +5834,10 @@ mod tests {
     /// a lease, stays refused.
     #[test]
     fn a_version_whose_client_predates_runtime_leases_is_removed() {
-        let Some(root) = std::env::var_os("LEGACY_REMOVE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_whose_client_predates_runtime_leases_is_removed"
-                ])
-                .env("LEGACY_REMOVE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "LEGACY_REMOVE_TEST_ROOT",
+            "backend::tests::a_version_whose_client_predates_runtime_leases_is_removed",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5741,27 +5871,10 @@ mod tests {
     /// folder is gone (a stale pick resolves through the installed fallbacks).
     #[test]
     fn a_version_is_removed_even_when_the_selection_refresh_fails() {
-        let Some(root) = std::env::var_os("REMOVE_SETTINGS_FAIL_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_is_removed_even_when_the_selection_refresh_fails"
-                ])
-                .env("REMOVE_SETTINGS_FAIL_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "REMOVE_SETTINGS_FAIL_ROOT",
+            "backend::tests::a_version_is_removed_even_when_the_selection_refresh_fails",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5794,27 +5907,10 @@ mod tests {
     #[cfg(windows)]
     fn a_running_legacy_version_is_refused_whole_and_removed_once_it_closes() {
         use std::os::windows::fs::OpenOptionsExt;
-        let Some(root) = std::env::var_os("OPEN_LEGACY_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_running_legacy_version_is_refused_whole_and_removed_once_it_closes"
-                ])
-                .env("OPEN_LEGACY_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "OPEN_LEGACY_TEST_ROOT",
+            "backend::tests::a_running_legacy_version_is_refused_whole_and_removed_once_it_closes",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5850,27 +5946,10 @@ mod tests {
     /// takes its resources from as well — not only a removal a player asks for.
     #[test]
     fn a_version_a_native_build_takes_its_resources_from_is_kept() {
-        let Some(root) = std::env::var_os("DEPENDENT_BASE_TEST_ROOT") else {
-            let root = tempfile::tempdir().unwrap();
-            assert!(Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--include-ignored",
-                    "--exact",
-                    "backend::tests::a_version_a_native_build_takes_its_resources_from_is_kept"
-                ])
-                .env("DEPENDENT_BASE_TEST_ROOT", root.path())
-                .env("HORIZON_LAUNCHER_HOME", root.path())
-                .env("HORIZON_HOME", root.path().join("home"))
-                .env("XDG_DATA_HOME", root.path().join("xdg-data"))
-                .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
-                .env("HORIZON_LAUNCHER_TRASH", root.path().join("trash"))
-                .env("HORIZON_LAUNCHER_CLIPBOARD", root.path().join("clipboard"))
-                .env("HORIZON_LAUNCHER_DESKTOP", root.path().join("desktop"))
-                .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
-                .env("HORIZON_NO_AUDIO", "1")
-                .status()
-                .unwrap()
-                .success());
+        let Some(root) = removal_test_root(
+            "DEPENDENT_BASE_TEST_ROOT",
+            "backend::tests::a_version_a_native_build_takes_its_resources_from_is_kept",
+        ) else {
             return;
         };
         let root = PathBuf::from(root);
@@ -5975,12 +6054,14 @@ mod tests {
             Err("no network in tests".into())
         };
         let log = |_: String| {};
+        let cancel = AtomicBool::new(false);
         let refused = download_for(
             &pins,
             &dir,
             Err(account::NoOwner::default()),
             false,
             &fetch,
+            &cancel,
             &log,
         )
         .unwrap_err();
@@ -6002,7 +6083,7 @@ mod tests {
             (no_owner(), false),
             (no_owner(), true),
         ] {
-            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &log).is_err());
+            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
         }
         assert!(asked.lock().unwrap().is_empty());
         assert!(!dir.exists());
@@ -6021,7 +6102,7 @@ mod tests {
             owner: Some((owner, secrets)),
             ..Default::default()
         });
-        assert!(download_for(&pins, &dir, pass, true, &fetch, &log).is_err());
+        assert!(download_for(&pins, &dir, pass, true, &fetch, &cancel, &log).is_err());
         assert!(!asked.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
 
@@ -6034,7 +6115,7 @@ mod tests {
         .unwrap();
         asked.lock().unwrap().clear();
         for (pass, signed_in) in [(Err(account::NoOwner::default()), true), (no_owner(), true)] {
-            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &log).is_err());
+            assert!(download_for(&pins, &dir, pass, signed_in, &fetch, &cancel, &log).is_err());
         }
         assert!(asked.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
@@ -6072,7 +6153,7 @@ mod tests {
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
         assert!(body("download_for").contains("mojang::download_http("));
-        assert!(body("download_for_owner").contains("account::launch("));
+        assert!(body("download_for_owner").contains("account::launch_fresh("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.
         assert_eq!(backend.matches("download_for(").count(), 2);
@@ -6201,6 +6282,12 @@ pub fn {f}("
             "preparing the build prepares its base"
         );
         assert_eq!(prepared_in(&base), base);
+        // What `prepare --version` resolves to: the base it prepares, and the build it names.
+        assert_eq!(
+            prepare_target(&native),
+            (base.clone(), Some(native.clone()))
+        );
+        assert_eq!(prepare_target(&base), (base.clone(), None));
         assert!(crate::native_mods::resource_dependents(&base));
         assert!(remove_version(&base).is_err());
         assert!(base_dir.join(COMPLETE).exists());
@@ -8693,6 +8780,236 @@ pub fn {f}("
     }
 
     #[test]
+    fn an_interrupted_copy_is_swept_and_the_next_one_completes() {
+        let versions = std::env::temp_dir().join(format!(
+            "horizon-launcher-sweep-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&versions);
+        let write = |tag: &str, path: &str, text: &str| {
+            let path = versions.join(tag).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let release = |tag: &str| {
+            write(tag, COMPLETE, "");
+            let lock = serde_json::json!({
+                "minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}
+            });
+            write(tag, "research-lock.json", &lock.to_string());
+        };
+        let oracle = "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java";
+        release("v1");
+        write("v1", oracle, "heightmap");
+        write(
+            "v1",
+            &format!(".local/horizon-client/26.3/{RESOURCES_MANIFEST}"),
+            r#"{"schema": 7}"#,
+        );
+        write(
+            "v1",
+            ".local/horizon-client/26.3/worldgen/biomes.json",
+            "{}",
+        );
+        release("v2");
+        write("v2", oracle, "heightmap");
+        // Copies killed before they renamed their folder, from earlier starts.
+        let parent = versions.join("v2/.local/horizon-client");
+        fs::create_dir_all(&parent).unwrap();
+        // A copy of a running process is left alone.
+        let live = parent.join(format!(".26.3.partial-{}-9", std::process::id()));
+        fs::create_dir_all(&live).unwrap();
+        assert!(sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(live.exists());
+        fs::remove_dir_all(&live).unwrap();
+        for partial in [
+            format!(".26.3.partial-{}-0", u32::MAX),
+            format!(".26.3.partial-{}-1", u32::MAX - 1),
+        ] {
+            fs::create_dir_all(parent.join(&partial)).unwrap();
+            fs::write(parent.join(&partial).join("half"), b"half").unwrap();
+        }
+        assert_eq!(reuse_prepared(&versions, "v2"), Some("v1".into()));
+        assert!(resources_at(&versions.join("v2"))
+            .join("worldgen/biomes.json")
+            .is_file());
+        let left: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["26.3"]);
+        // One left beside an already prepared version goes too, and nothing is copied again.
+        fs::create_dir_all(parent.join(format!(".26.3.partial-{}-0", u32::MAX))).unwrap();
+        assert_eq!(reuse_prepared(&versions, "v2"), None);
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&versions);
+    }
+
+    #[test]
+    fn a_native_build_never_copies_resources_into_its_own_folder() {
+        let versions = std::env::temp_dir().join(format!(
+            "horizon-launcher-native-copy-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&versions);
+        let write = |tag: &str, path: &str, text: &str| {
+            let path = versions.join(tag).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let lock = serde_json::json!({
+            "minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}
+        });
+        for tag in ["v1", "native-test"] {
+            write(tag, COMPLETE, "");
+            write(tag, "research-lock.json", &lock.to_string());
+            // A donor the preparer sources match, or it is rejected for another reason and the
+            // test can't tell the native guard from that.
+            write(
+                tag,
+                "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java",
+                "",
+            );
+        }
+        write(
+            "v1",
+            &format!(".local/horizon-client/26.3/{RESOURCES_MANIFEST}"),
+            r#"{"schema": 7}"#,
+        );
+        write(
+            "v1",
+            ".local/horizon-client/26.3/worldgen/biomes.json",
+            "{}",
+        );
+        // A native build reads its base's files: its own folder is neither filled nor kept.
+        let parent = versions.join("native-test/.local/horizon-client");
+        fs::create_dir_all(parent.join(format!(".26.3.partial-{}-0", u32::MAX))).unwrap();
+        assert_eq!(reuse_prepared(&versions, "native-test"), None);
+        assert!(!parent.join("26.3").exists());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        assert!(resources_at(&versions.join("v1"))
+            .join("worldgen/biomes.json")
+            .is_file());
+        // The control: the same donor is compatible with an ordinary version, so the None above
+        // is the native guard, not a rejected donor.
+        write("ordinary", COMPLETE, "");
+        write("ordinary", "research-lock.json", &lock.to_string());
+        write(
+            "ordinary",
+            "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java",
+            "",
+        );
+        assert_eq!(reuse_prepared(&versions, "ordinary"), Some("v1".into()));
+        assert!(resources_at(&versions.join("ordinary"))
+            .join("worldgen/biomes.json")
+            .is_file());
+        let _ = fs::remove_dir_all(&versions);
+    }
+
+    #[test]
+    fn a_recycled_pid_does_not_block_resource_reuse() {
+        let versions = std::env::temp_dir().join(format!(
+            "horizon-launcher-copy-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&versions);
+        let parent = versions.join("v2/.local/horizon-client");
+        fs::create_dir_all(&parent).unwrap();
+        let lock_of = |partial: &Path| {
+            partial.with_file_name(format!(
+                "{}.lock",
+                partial.file_name().unwrap().to_string_lossy()
+            ))
+        };
+        // A killed copy leaves its folder behind, and a live process may have reused its pid.
+        let stale = parent.join(format!(".26.3.partial-{}-0", std::process::id()));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("half"), b"half").unwrap();
+        // Its lock is free, so it is not a running copy: swept despite the live pid.
+        fs::File::create(lock_of(&stale)).unwrap();
+        assert!(!sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(!stale.exists());
+        assert!(!lock_of(&stale).exists());
+        // A copy that is really running holds its lock.
+        let running = parent.join(format!(".26.3.partial-{}-1", std::process::id()));
+        fs::create_dir_all(&running).unwrap();
+        let lock = fs::File::create(lock_of(&running)).unwrap();
+        lock.try_lock().unwrap();
+        assert!(sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(running.exists());
+        drop(lock);
+        assert!(!sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(!running.exists());
+        assert!(!lock_of(&running).exists());
+        // An orphaned lock whose staging folder was never created is swept once unlocked, and
+        // treated as a live copy while held.
+        let orphan_lock = parent.join(format!(".26.3.partial-{}-2.lock", std::process::id()));
+        let held_orphan = fs::File::create(&orphan_lock).unwrap();
+        held_orphan.try_lock().unwrap();
+        assert!(sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(orphan_lock.exists());
+        drop(held_orphan);
+        assert!(!sweep_copy_partials(&parent, "26.3", process_alive));
+        assert!(!orphan_lock.exists());
+        let _ = fs::remove_dir_all(&versions);
+    }
+
+    #[test]
+    fn reuse_prepared_creates_missing_parent_before_locking() {
+        let versions = std::env::temp_dir().join(format!(
+            "horizon-launcher-missing-parent-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&versions);
+        let write = |tag: &str, path: &str, text: &str| {
+            let path = versions.join(tag).join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let lock = serde_json::json!({
+            "minecraft": {"version": "26.3", "client_sha1": "c", "server_sha1": "s"}
+        });
+        let oracle = "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java";
+        for tag in ["v1", "fresh"] {
+            write(tag, COMPLETE, "");
+            write(tag, "research-lock.json", &lock.to_string());
+            write(tag, oracle, "heightmap");
+        }
+        write(
+            "v1",
+            &format!(".local/horizon-client/26.3/{RESOURCES_MANIFEST}"),
+            r#"{"schema": 7}"#,
+        );
+        write(
+            "v1",
+            ".local/horizon-client/26.3/worldgen/biomes.json",
+            "{}",
+        );
+        // Fresh target has no `.local/horizon-client` parent yet.
+        let parent = versions.join("fresh/.local/horizon-client");
+        assert!(!parent.exists());
+        assert_eq!(reuse_prepared(&versions, "fresh"), Some("v1".into()));
+        assert!(resources_at(&versions.join("fresh"))
+            .join("worldgen/biomes.json")
+            .is_file());
+        let left: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["26.3"]);
+        // When the parent cannot be created (blocked by a file), the copy is skipped rather than
+        // proceeding unlocked.
+        write("blocked", COMPLETE, "");
+        write("blocked", "research-lock.json", &lock.to_string());
+        write("blocked", oracle, "heightmap");
+        write("blocked", ".local", "not a dir");
+        assert_eq!(reuse_prepared(&versions, "blocked"), None);
+        let _ = fs::remove_dir_all(&versions);
+    }
+
+    #[test]
     fn prepared_versions_get_the_run_time_reports_without_preparing_again() {
         let versions = std::env::temp_dir().join(format!(
             "horizon-launcher-reports-test-{}",
@@ -8741,13 +9058,13 @@ pub fn {f}("
         // Once there they stay as they are, even when the scratch output is gone.
         fs::remove_dir_all(versions.join("v2026.10.13/.local/datagen")).unwrap();
         assert!(complete_reports(&versions, "v2026.10.13"));
-        let left: Vec<_> = fs::read_dir(resources("v2026.10.14"))
+        let left = fs::read_dir(resources("v2026.10.14"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().into_string().unwrap())
             .filter(|n| n.contains("partial"))
-            .collect();
-        assert!(left.is_empty());
+            .count();
+        assert_eq!(left, 0);
         let _ = fs::remove_dir_all(&versions);
     }
 
@@ -9536,6 +9853,7 @@ pub fn {f}("
             scratch.path(),
             MinecraftFrom::Install,
             &|_| {},
+            &prepare_job::Stop::Window(&std::sync::atomic::AtomicBool::new(false)),
         )
         .err()
         .unwrap();
@@ -9572,20 +9890,6 @@ pub fn {f}("
             "{error}"
         );
         assert!(error.ends_with(download), "{error}");
-    }
-
-    /// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
-    fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::thread::scope(|scope| {
-                let thread = scope.spawn(|| {
-                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    panic!("deliberately poisoned lock");
-                });
-                let _ = thread.join();
-            });
-        }));
-        assert!(lock.lock().is_err(), "the lock is poisoned");
     }
 
     #[test]
@@ -9731,4 +10035,4 @@ pub fn {f}("
 }
 
 mod messages;
-pub use messages::Msg;
+pub use messages::{Msg, PlayFound};

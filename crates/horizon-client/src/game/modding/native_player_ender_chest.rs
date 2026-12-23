@@ -54,8 +54,8 @@ impl Game<'_> {
                 return;
             }
             menus.ender_request = Some(EnderRequest::Busy);
-            accepted =
-                game.guest_may_open(conn, MENU, None) && game.ender_viewer(player) == Some(conn);
+            accepted = game.guest_may_open(conn, MENU, None, true)
+                && game.ender_viewer(player) == Some(conn);
             if let Some(menus) = game.lan.as_mut().and_then(|host| host.menus.get_mut(&conn)) {
                 menus.ender_request = accepted.then_some(EnderRequest::Accepted(player));
             }
@@ -120,7 +120,10 @@ impl Game<'_> {
             },
             PlayerRead::Guest(g) => numbered(&g.ender_items),
         };
-        Some(super::native_player_inventory::convertible_stacks(slots, |(_, stack)| stack))
+        Some(super::native_player_inventory::convertible_stacks(
+            slots,
+            |(_, stack)| stack,
+        ))
     }
 
     /// `PlayerEnderChestContainer.setItem`, in the player's turn.

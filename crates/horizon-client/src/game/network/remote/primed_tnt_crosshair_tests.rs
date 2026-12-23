@@ -45,8 +45,6 @@ fn the_crosshair_picks_only_visible_in_reach_primed_tnt() {
     mod_platform::testing::with_mods(mods, || {
         with_interaction_game(true, |game| {
             game.set_mode_id(0);
-            game.entity_reach = 3.0;
-            game.block_reach = 4.5;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
@@ -138,8 +136,6 @@ fn print_use_clicks() {
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
         game.inventory[game.selected] = Some(ItemStack::new("minecraft:stick", 1));
         game.offhand = None;
-        game.entity_reach = 3.0;
-        game.block_reach = 4.5;
         game.yaw = 0.0;
         game.pitch = 0.0;
         game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);
@@ -236,12 +232,17 @@ fn print_falling_and_chain_clicks(game: &mut Game<'_>, tnt: i32) {
     };
     for case in ["open", "nearer_cow", "farther_cow", "wall", "out_of_reach"] {
         fresh(game);
-        game.falling
-            .update(0, |f| f.position.z = if case == "out_of_reach" { 7.5 } else { 5.5 });
+        game.falling.update(0, |f| {
+            f.position.z = if case == "out_of_reach" { 7.5 } else { 5.5 }
+        });
         if case == "nearer_cow" || case == "farther_cow" {
             let z = if case == "nearer_cow" { 4.5 } else { 6.5 };
-            game.mobs
-                .push(Mob::new(cow_id, cow_type.clone(), Vec3::new(0.5, 65.0, z), 0.0));
+            game.mobs.push(Mob::new(
+                cow_id,
+                cow_type.clone(),
+                Vec3::new(0.5, 65.0, z),
+                0.0,
+            ));
         }
         game.world
             .set(0, 65, 4, if case == "wall" { stone } else { air })
@@ -255,18 +256,24 @@ fn print_falling_and_chain_clicks(game: &mut Game<'_>, tnt: i32) {
     // Copassenger: player 7 and the falling block ride, through 901, the
     // root vehicle 900; the cow behind rides nothing.
     fresh(game);
-    game.mobs.push(Mob::new(
-        cow_id,
-        cow_type,
-        Vec3::new(0.5, 65.0, 6.5),
-        0.0,
-    ));
+    game.mobs
+        .push(Mob::new(cow_id, cow_type, Vec3::new(0.5, 65.0, 6.5), 0.0));
     game.riding = Some(901);
     if let Some(r) = game.remote.as_mut() {
-        r.passenger_vehicles
-            .insert(901, PassengerSeat { vehicle: 900, index: 0 });
-        r.passenger_vehicles
-            .insert(falling_id, PassengerSeat { vehicle: 901, index: 0 });
+        r.passenger_vehicles.insert(
+            901,
+            PassengerSeat {
+                vehicle: 900,
+                index: 0,
+            },
+        );
+        r.passenger_vehicles.insert(
+            falling_id,
+            PassengerSeat {
+                vehicle: 901,
+                index: 0,
+            },
+        );
     }
     println!("tnt-crosshair: chain copassenger {}", picked(game));
 
@@ -275,8 +282,13 @@ fn print_falling_and_chain_clicks(game: &mut Game<'_>, tnt: i32) {
     game.riding = None;
     if let Some(r) = game.remote.as_mut() {
         r.passenger_vehicles.clear();
-        r.passenger_vehicles
-            .insert(7, PassengerSeat { vehicle: falling_id, index: 0 });
+        r.passenger_vehicles.insert(
+            7,
+            PassengerSeat {
+                vehicle: falling_id,
+                index: 0,
+            },
+        );
     }
     println!("tnt-crosshair: chain root {}", picked(game));
 
@@ -284,10 +296,20 @@ fn print_falling_and_chain_clicks(game: &mut Game<'_>, tnt: i32) {
     fresh(game);
     if let Some(r) = game.remote.as_mut() {
         r.passenger_vehicles.clear();
-        r.passenger_vehicles
-            .insert(7, PassengerSeat { vehicle: 900, index: 0 });
-        r.passenger_vehicles
-            .insert(falling_id, PassengerSeat { vehicle: 999, index: 0 });
+        r.passenger_vehicles.insert(
+            7,
+            PassengerSeat {
+                vehicle: 900,
+                index: 0,
+            },
+        );
+        r.passenger_vehicles.insert(
+            falling_id,
+            PassengerSeat {
+                vehicle: 999,
+                index: 0,
+            },
+        );
     }
     println!("tnt-crosshair: chain unrelated {}", picked(game));
 }
@@ -337,8 +359,6 @@ fn check_projectile_order(game: &mut Game<'_>, spy: &ClickSpy) {
 
 fn check_spectator_crosshair(game: &mut Game<'_>) {
     game.set_mode_id(3);
-    game.entity_reach = 3.0;
-    game.block_reach = 4.5;
     game.carts.push(Minecart::new(
         700,
         CartKind::Chest,
@@ -364,7 +384,10 @@ fn check_spectator_crosshair(game: &mut Game<'_>) {
     // LocalPlayer.pick sees the closer entity within block reach and
     // returns a miss after applying the shorter entity reach.
     game.tnts[0].position.z = 7.1;
-    assert!(game.primed_tnt_hit(game.entity_reach).is_none());
+    assert!(
+        game.primed_tnt_hit(game.entity_interaction_range())
+            .is_none()
+    );
     assert!(
         !game.spectator_crosshair(),
         "the reach-filtered pick misses"
@@ -511,6 +534,7 @@ fn spawn_test_falling_block(
 ) {
     game.falling.push(crate::game::FallingBlock {
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0; 2],
         join: Default::default(),
@@ -549,7 +573,11 @@ fn track_test_entity(game: &mut Game<'_>, id: u32, kind: &str, position: [f64; 3
                 position,
                 codec_base: position,
                 silent: false,
+                spawn_data: 0,
                 vehicle: None,
+                pose: mod_api::Pose::Standing,
+                size_answer: None,
+                tick_count: 0,
             },
         );
     }
@@ -572,8 +600,6 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                 r.entity_id = 7;
             }
             game.set_mode_id(0);
-            game.entity_reach = 3.0;
-            game.block_reach = 4.5;
             game.yaw = 0.0;
             game.pitch = 0.0;
 
@@ -600,7 +626,12 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
 
             let falling_id = 801_u32;
             spawn_test_falling_block(game, falling_id, sand, Vec3::new(0.5, 65.0, 5.5));
-            track_test_entity(game, falling_id, "minecraft:falling_block", [0.5, 65.0, 5.5]);
+            track_test_entity(
+                game,
+                falling_id,
+                "minecraft:falling_block",
+                [0.5, 65.0, 5.5],
+            );
             let falling_ref = game.entity(falling_id).unwrap();
 
             // Open view: falling block is picked by crosshair, remote object hit, and client targeting.
@@ -683,7 +714,10 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
             game.carts.clear();
             game.world.set(0, 65, 7, barrel).unwrap();
             game.falling.update(0, |f| f.position.z = 7.1);
-            assert!(game.falling_block_hit(game.entity_reach).is_none());
+            assert!(
+                game.falling_block_hit(game.entity_interaction_range())
+                    .is_none()
+            );
             assert!(
                 !game.spectator_crosshair(),
                 "out-of-entity-reach falling block still hides barrel behind it"
@@ -729,16 +763,41 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
 
             game.riding = Some(901);
             if let Some(r) = game.remote.as_mut() {
-                r.passenger_vehicles
-                    .insert(901, PassengerSeat { vehicle: 900, index: 0 });
-                r.passenger_vehicles
-                    .insert(7, PassengerSeat { vehicle: 901, index: 0 });
-                r.passenger_vehicles
-                    .insert(falling_id, PassengerSeat { vehicle: 901, index: 0 });
-                r.passenger_vehicles
-                    .insert(chained_tnt_id, PassengerSeat { vehicle: 900, index: 0 });
-                r.passenger_vehicles
-                    .insert(902, PassengerSeat { vehicle: 900, index: 0 });
+                r.passenger_vehicles.insert(
+                    901,
+                    PassengerSeat {
+                        vehicle: 900,
+                        index: 0,
+                    },
+                );
+                r.passenger_vehicles.insert(
+                    7,
+                    PassengerSeat {
+                        vehicle: 901,
+                        index: 0,
+                    },
+                );
+                r.passenger_vehicles.insert(
+                    falling_id,
+                    PassengerSeat {
+                        vehicle: 901,
+                        index: 0,
+                    },
+                );
+                r.passenger_vehicles.insert(
+                    chained_tnt_id,
+                    PassengerSeat {
+                        vehicle: 900,
+                        index: 0,
+                    },
+                );
+                r.passenger_vehicles.insert(
+                    902,
+                    PassengerSeat {
+                        vehicle: 900,
+                        index: 0,
+                    },
+                );
             }
 
             assert_eq!(
@@ -776,8 +835,13 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
             game.riding = None;
             if let Some(r) = game.remote.as_mut() {
                 r.passenger_vehicles.remove(&7);
-                r.passenger_vehicles
-                    .insert(903, PassengerSeat { vehicle: 900, index: 0 });
+                r.passenger_vehicles.insert(
+                    903,
+                    PassengerSeat {
+                        vehicle: 900,
+                        index: 0,
+                    },
+                );
                 r.camera = Some(903);
             }
             assert_eq!(
@@ -790,5 +854,51 @@ fn check_falling_blocks_and_camera_vehicle_chain() {
                     .is_some()
             );
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn client_host_crosshair_living_gates_on_client_window_title_and_player() {
+    use crate::game::execution_role::ExecutionRole;
+    use mod_api::prelude::ClientViewClientHost;
+
+    with_interaction_game(true, |game| {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Setup);
+        game.set_mode_id(0);
+        game.yaw = 0.0;
+        game.pitch = 0.0;
+
+        // Empty crosshair: false.
+        assert!(!ClientViewClientHost::crosshair_living(game));
+
+        let cow = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+        game.mobs.push(horizon_client::mobs::Mob::new(
+            950,
+            cow,
+            Vec3::new(0.5, 65.0, 4.5),
+            0.0,
+        ));
+        assert_eq!(game.crosshair_living(), Some(true));
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // Server execution role: host API is false while internal HUD path stays unchanged.
+        game.options.execution_role = ExecutionRole::IntegratedServer;
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        assert_eq!(game.crosshair_living(), Some(true));
+        game.options.execution_role = ExecutionRole::Client;
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // Title screen: host API is false.
+        game.title = Some(game.new_title(std::path::PathBuf::from("saves")));
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        game.title = None;
+        assert!(ClientViewClientHost::crosshair_living(game));
+
+        // No local player: host API is false.
+        let saved_player = game.player.take();
+        assert!(!ClientViewClientHost::crosshair_living(game));
+        game.player = saved_player;
+        assert!(ClientViewClientHost::crosshair_living(game));
     });
 }

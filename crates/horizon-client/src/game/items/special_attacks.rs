@@ -37,7 +37,7 @@ impl Game<'_> {
         let ((amount, scale, _, _), admitted) = self.melee_damage_with_admission(
             "minecraft:ender_dragon",
             false,
-            self.dragon.as_ref().map(|dragon| dragon.id),
+            self.dragon_part_owner_id(id),
         );
         self.swing_arm();
         if !admitted {
@@ -56,14 +56,24 @@ impl Game<'_> {
         let sweep = self.sweep_before_hit("minecraft:ender_dragon", false);
         let hurt = self.hit_special(id, amount, true, DamageKind::PlayerAttack, None);
         if let (Some(area), Hurt::Landed { .. }) = (area, hurt) {
+            let dragon_id = self.dragon_part_owner_id(id).unwrap_or(id);
             let origin = self
                 .dragon
-                .as_ref()
+                .get(dragon_id)
                 .map(|d| [d.position.x, d.position.y, d.position.z]);
-            let (knockback, _) =
-                self.extra_knockback("minecraft:ender_dragon", origin, scale);
+            let (knockback, _) = self.extra_knockback("minecraft:ender_dragon", origin, scale);
             self.attack_effects(area, sweep, None, false, super::mace::Spared::Nothing, None);
-            self.post_attack_dragon_burst();
+            self.set_player_hurt_target(None);
+            self.post_attack_dragon_burst(dragon_id);
+            // `itemAttackInteraction` on the part's parent dragon: the
+            // post-attack effects run first, then `postHurtEnemy` wears the
+            // weapon. A crystal is no LivingEntity, so destroying one never
+            // wears it.
+            if self.hit_dragon_part(id).is_some()
+                && let Some(stack) = self.held().cloned()
+            {
+                self.weapon_wear(&stack);
+            }
             self.special_attack_slowdown(knockback);
             self.special_attack_exhaustion();
         }
@@ -115,11 +125,9 @@ impl Game<'_> {
         ) && self.hurt_cart_result(i, damage, self.creative, burning, CartHit::player())
             && damage > 0.0
         {
-            let (knockback, _) = self.extra_knockback(
-                kind,
-                Some([victim.x, victim.y, victim.z]),
-                scale,
-            );
+            self.set_player_hurt_target(None);
+            let (knockback, _) =
+                self.extra_knockback(kind, Some([victim.x, victim.y, victim.z]), scale);
             self.special_attack_slowdown(knockback);
             self.special_attack_exhaustion();
         }

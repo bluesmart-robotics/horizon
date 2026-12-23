@@ -30,9 +30,7 @@ impl Game<'_> {
     /// `BedRule.canSleep` of the bed at `pos` in the current dimension.
     pub(super) fn bed_can_sleep_now(&self, pos: [i32; 3]) -> bool {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        self.bed_rule_for(state)
-            .can_sleep
-            .test(self.dark_outside())
+        self.bed_rule_for(state).can_sleep.test(self.dark_outside())
     }
     /// What `CanContinueSleepingEvent.getProblem` holds for a sleeper in the
     /// bed whose head is at `head`: its bed gone (`checkBedExists`), or for a
@@ -199,6 +197,7 @@ impl Game<'_> {
         };
         shape_top(
             self.outline_boxes_iter(
+                &self.world,
                 self.world.block(at[0], at[1], at[2]),
                 &self.be_anims,
                 at,

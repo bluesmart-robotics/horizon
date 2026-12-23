@@ -121,6 +121,90 @@ fn item_tag_diamond_resolves_past_the_old_depth_limit() {
 }
 
 #[test]
+fn convention_members_follow_material_overrides_without_a_content_marker() {
+    use mod_vocab::convention_tags::{block_items, dyes, fluid, item};
+    let root = Path::new("");
+    let items = load_tag_lists(root, "item", &PackOverlay::NONE).unwrap();
+    assert_eq!(
+        items[&item::INGOTS_GOLD.to_string()],
+        ["minecraft:gold_ingot"]
+    );
+    assert_eq!(
+        items[&dyes::LIGHT_BLUE.to_string()],
+        ["minecraft:light_blue_dye"]
+    );
+    assert_eq!(
+        items[&item::ENCHANTING_FUELS.to_string()],
+        ["minecraft:lapis_lazuli"]
+    );
+    let fluids = load_tag_lists(root, "fluid", &PackOverlay::NONE).unwrap();
+    assert_eq!(
+        fluids[&fluid::WATER.to_string()],
+        ["minecraft:water", "minecraft:flowing_water"]
+    );
+    let files = [tag(
+        "block",
+        "c:ores/iron",
+        vec![
+            json!({"values":["gold_block"],"remove":["iron_ore"]}),
+            json!({"values":["iron_ore"]}),
+        ],
+    )];
+    let blocks = load_tag_lists(root, "block", &PackOverlay::new(&files)).unwrap();
+    assert_eq!(
+        blocks[&block_items::ORES_IRON.to_string()],
+        [
+            "minecraft:deepslate_iron_ore",
+            "minecraft:gold_block",
+            "minecraft:iron_ore"
+        ]
+    );
+    assert!(
+        blocks["c:ores"]
+            .iter()
+            .any(|id| id == "minecraft:gold_block")
+    );
+    assert!(
+        !items["c:ores"]
+            .iter()
+            .any(|id| id == "minecraft:gold_block")
+    );
+}
+
+#[test]
+fn only_valid_replacements_clear_convention_members() {
+    let root = std::env::temp_dir().join(format!("horizon-tag-replace-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join(crate::content_namespaces::MARKER),
+        br#"["fixture"]"#,
+    )
+    .unwrap();
+    for (kind, path, seed) in [
+        ("item", "ingots/gold", "minecraft:gold_ingot"),
+        ("block", "ores/iron", "minecraft:iron_ore"),
+        ("fluid", "water", "minecraft:water"),
+        ("enchantment", "increase_block_drops", "minecraft:fortune"),
+    ] {
+        let file = root.join(format!("data/c/tags/{kind}/{path}.json"));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, br#"{"replace":true,"values":"invalid"}"#).unwrap();
+        let id = format!("c:{path}");
+        let files = [tag(
+            kind,
+            &id,
+            vec![json!({"replace":true,"values":[false]})],
+        )];
+        let loaded = load_tag_lists(&root, kind, &PackOverlay::new(&files)).unwrap();
+        assert!(loaded[&id].iter().any(|entry| entry == seed), "{kind}");
+        let files = [tag(kind, &id, vec![json!({"replace":true,"values":[]})])];
+        let cleared = load_tag_lists(&root, kind, &PackOverlay::new(&files)).unwrap();
+        assert!(cleared[&id].is_empty(), "{kind}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn vanilla_convention_item_tags_are_below_content_mod_tags() {
     let root = std::env::temp_dir().join(format!(
         "horizon-convention-item-tags-{}",
@@ -246,6 +330,51 @@ fn pack_block_tag_missing_a_required_block_is_omitted() {
     assert_eq!(loaded["minecraft:logs"], ["minecraft:oak_log"]);
 }
 
+/// Block entity type tags resolve against `registries.json` entries,
+/// including content mods' types: an optional unknown member drops, a
+/// required unknown member omits the whole tag, and registered members stay.
+#[test]
+fn block_entity_tag_members_validate_against_registries_json() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-tag-block-entity-required-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("data/minecraft/tags/block_entity_type")).unwrap();
+    fs::write(
+        root.join("registries.json"),
+        json!({"minecraft:block_entity_type": {"entries": {
+            "minecraft:furnace": {},
+            "test:machine": {}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let files = [
+        tag(
+            "block_entity_type",
+            "minecraft:machines",
+            vec![json!({"replace": true, "values": [
+                "minecraft:furnace",
+                "test:machine",
+                {"id": "test:absent", "required": false}
+            ]})],
+        ),
+        tag(
+            "block_entity_type",
+            "minecraft:broken",
+            vec![json!({"values": ["minecraft:furnace", "test:absent"]})],
+        ),
+    ];
+    let loaded = load_tag_lists(&root, "block_entity_type", &PackOverlay::new(&files)).unwrap();
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(
+        loaded["minecraft:machines"],
+        ["minecraft:furnace", "test:machine"]
+    );
+    assert!(!loaded.contains_key("minecraft:broken"));
+}
+
 /// A goat-horn instrument tag naming an instrument no pack defines: an
 /// optional element adds nothing, a required one fails its tag (which
 /// `TagLoader.build` omits, publishing only built tags), and pack-defined
@@ -314,7 +443,7 @@ fn pack_fluid_tag_may_name_a_declared_tank_fluid() {
             vec![json!({"values": ["test_code:missing"]})],
         ),
     ];
-    crate::items::install_declared_fluids(|| vec!["test_code:gas".to_owned()]);
+    horizon_world::tag_layers::install_declared_fluids(|| vec!["test_code:gas".to_owned()]);
     let loaded = load_tag_lists(&root, "fluid", &PackOverlay::new(&files)).unwrap();
     fs::remove_dir_all(&root).unwrap();
     assert_eq!(loaded["test_mod:gases"], ["test_code:gas"]);

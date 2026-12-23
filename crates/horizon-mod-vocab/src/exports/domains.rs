@@ -8,6 +8,10 @@ pub mod item;
 pub mod permission;
 pub mod runtime;
 pub mod text;
+// Outside `wire`, whose whole text every call's identity covers.
+mod published_events;
+#[allow(missing_docs)]
+pub(crate) mod published_forms;
 pub mod wire;
 pub mod world;
 pub use backend::{
@@ -15,6 +19,7 @@ pub use backend::{
     ClientBackendMutRef, NoBackend, backend_mut_of, backend_of, client_backend_mut_of,
 };
 pub use block::types::*;
+pub use client::sound_effects::{SoundEffects, SoundPlay};
 pub use client::types::*;
 pub use command::types::*;
 pub use entity::armor_stand::{ArmorStandFlags, ArmorStandPose};

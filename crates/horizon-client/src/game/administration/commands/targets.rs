@@ -80,8 +80,7 @@ impl Game<'_> {
                 .is_some_and(|a| a.health > 0.0),
             Target::Dragon(id) => self
                 .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
+                .get(id)
                 .is_some_and(|d| d.alive()),
             Target::Item(_)
             | Target::Orb(_)
@@ -198,8 +197,7 @@ impl Game<'_> {
                 .map(|c| [c.position.x, c.position.y, c.position.z]),
             Target::Dragon(id) => self
                 .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
+                .get(id)
                 .map(|d| [d.position.x, d.position.y, d.position.z]),
             Target::Cushion(id) => self
                 .cushions
@@ -237,13 +235,8 @@ impl Game<'_> {
                 let p = horizon_client::mobs::leash::knot_state(fence).position;
                 [p.x, p.y, p.z]
             }),
-            // Stage 3's insertion joins live rows; a selector cannot find one yet.
             Target::General(id) => self
-                .resident_entities
-                .general
-                .rows
-                .iter()
-                .find(|row| row.id == id)
+                .general_row(id)
                 .map(|row| [row.position.x, row.position.y, row.position.z]),
         }
     }
@@ -302,8 +295,7 @@ impl Game<'_> {
                 .map(|c| [c.previous.x, c.previous.y, c.previous.z]),
             Target::Dragon(id) => self
                 .dragon
-                .as_ref()
-                .filter(|d| d.id == id)
+                .get(id)
                 .map(|d| [d.previous.x, d.previous.y, d.previous.z]),
             Target::DragonPart(id) => self.resident_dragon_part(id).map(|(d, i)| {
                 let p = d.parts[i].1;
@@ -358,10 +350,7 @@ impl Game<'_> {
     /// is a fixed id: a selector resolves every candidate's type, and only
     /// the variable families (a mob's kind, a boat's wood, a mod's `Other`)
     /// own a string. The text is exactly `target_type`'s.
-    pub(in crate::game) fn target_type_cow(
-        &self,
-        t: Target,
-    ) -> std::borrow::Cow<'static, str> {
+    pub(in crate::game) fn target_type_cow(&self, t: Target) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow;
         match t {
             Target::Player | Target::Guest(_) => Cow::Borrowed("minecraft:player"),
@@ -378,7 +367,16 @@ impl Game<'_> {
                 .find(|p| p.id == id)
                 .map_or_else(|| Cow::Borrowed(""), |p| Cow::Borrowed(p.entity_type())),
             Target::Stand(_) => Cow::Borrowed("minecraft:armor_stand"),
-            Target::General(_) => Cow::Borrowed(""),
+            Target::General(id) => self.general_row(id).map_or_else(
+                || Cow::Borrowed(""),
+                |row| {
+                    Cow::Owned(
+                        crate::game::general::general_type_catalog()
+                            .key(row.type_slot)
+                            .to_owned(),
+                    )
+                },
+            ),
             Target::Frame(id) => {
                 if self.item_frames.iter().any(|f| f.id == id && f.glow) {
                     Cow::Borrowed("minecraft:glow_item_frame")
@@ -402,9 +400,7 @@ impl Game<'_> {
                 .map_or_else(|| Cow::Borrowed(""), |o| Cow::Owned(o.kind.clone())),
             Target::Crystal(_) => Cow::Borrowed("minecraft:end_crystal"),
             // `EnderDragonPart` takes its parent's type.
-            Target::Dragon(_) | Target::DragonPart(_) => {
-                Cow::Borrowed("minecraft:ender_dragon")
-            }
+            Target::Dragon(_) | Target::DragonPart(_) => Cow::Borrowed("minecraft:ender_dragon"),
             Target::Tnt(_) => Cow::Borrowed("minecraft:tnt"),
             Target::Cushion(_) => Cow::Borrowed("minecraft:cushion"),
             Target::Falling(_) => Cow::Borrowed("minecraft:falling_block"),

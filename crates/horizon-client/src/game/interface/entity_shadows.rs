@@ -61,7 +61,7 @@ impl Game<'_> {
         for c in &self.crystals {
             object(c.id, "minecraft:end_crystal", c.position, c.position);
         }
-        if let Some(d) = self.dragon.as_ref() {
+        for d in self.dragon.iter() {
             object(d.id, "minecraft:ender_dragon", d.previous, d.position);
         }
         casters
@@ -103,11 +103,13 @@ mod tests {
                 velocity: Vec3::ZERO,
                 fuse: 400,
                 on_ground: true,
+                support: Default::default(),
                 fall_distance: 0.0,
                 stuck: Vec3::ZERO,
                 in_water: false,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,
@@ -123,6 +125,7 @@ mod tests {
                 .unwrap();
             game.falling.push(crate::game::FallingBlock {
                 on_ground: false,
+                support: Default::default(),
                 attachment_lifetime: Default::default(),
                 rotation: [0.0; 2],
                 join: Default::default(),

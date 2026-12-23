@@ -119,6 +119,7 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
             GlyphStyle::Xbox => "Always shows Xbox buttons.",
             GlyphStyle::PlayStation => "Always shows PlayStation buttons.",
             GlyphStyle::Nintendo => "Always shows Nintendo buttons.",
+            GlyphStyle::Steam => "Always shows Steam buttons.",
         },
         Opt::PadNintendoButtons => {
             if pad.nintendo_letters {
@@ -239,6 +240,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::PadLookDeadzone,
                             "How far the right stick moves before the view turns. Raise it if the view drifts.",
                         ),
+                        option(
+                            Opt::PadFlickStick,
+                            "The right stick turns you at once by the angle you push it, like a compass: flick right to face right. Let go to re-arm it.",
+                        ),
+                        option(Opt::PadFlickStickSensitivity, "How far a flick turns you."),
                     ],
                 ),
                 (
@@ -445,6 +451,7 @@ fn glyphs_name(style: GlyphStyle) -> String {
         GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
         GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
         GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
+        GlyphStyle::Steam => "horizon.options.glyphs.steam",
     })
 }
 
@@ -458,6 +465,7 @@ impl Item {
             Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
+            Item::Option(Opt::PadFlickStick) => Some(c.flick_stick),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
             Item::Option(Opt::PadGyroInvertX) => Some(c.gyro_invert_x),

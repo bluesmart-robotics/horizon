@@ -51,7 +51,7 @@ thread_local! {
 impl Game<'_> {
     /// `chunk_heightmap`: the 256 column heights of a loaded chunk, `x + z * 16`.
     pub(super) fn chunk_heightmap(&self, chunk: ChunkRef, kind: Heightmap) -> Option<Vec<i16>> {
-        let world = self.native_level_world(chunk.level())?;
+        let world = self.native_level_view_world(chunk.level())?;
         let [cx, cz] = chunk.pos();
         if !world.chunks.contains_key(&(cx, cz)) {
             return None;
@@ -99,11 +99,13 @@ impl Game<'_> {
         let erasable: Vec<(i32, i32)> = chunks
             .iter()
             .copied()
+            // On an aliased level a chunk's records are its stored chunk's.
+            .map(|(x, z)| self.world.chunks.canonical((x, z)))
             .filter(|&(x, z)| {
                 chunk_in_world([x, z])
                     && !self.world.chunks.contains_key(&(x, z))
-                    && !self.streaming.commanded().contains(&(x, z))
-                    && !self.streaming.mod_tickets().holds((x, z))
+                    && !self.streaming.is_commanded(x, z)
+                    && !self.streaming.mod_holds(x, z)
                     && !self.chunk_owned_elsewhere((x, z))
             })
             .collect();
@@ -159,7 +161,7 @@ impl Game<'_> {
             let chunk_ref = mod_api::__private::game::chunk_ref(level, pos);
             request.held = self
                 .mod_ticket_streaming(chunk_ref, controller)?
-                .set_transient_forced(ticket, true);
+                .set_transient_forced(ticket, controller.footprint(), true);
         }
         REQUESTS.with(|r| r.borrow_mut().insert(id, request));
         Some(ChunkRequestTicket::new(level, id))
@@ -213,7 +215,11 @@ impl Game<'_> {
                 [request.chunk.0, request.chunk.1],
             );
             if let Some(streaming) = self.mod_ticket_streaming(chunk, request.controller) {
-                streaming.set_transient_forced(request.ticket(), false);
+                streaming.set_transient_forced(
+                    request.ticket(),
+                    request.controller.footprint(),
+                    false,
+                );
             }
         }
         true
